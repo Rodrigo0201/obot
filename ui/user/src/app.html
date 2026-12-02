@@ -21,6 +21,22 @@
 				}
 			})();
 		</script>
+		<script>
+			// Fork: mostra o nome da marca nos títulos de aba, sem editar cada página.
+			(function () {
+				var brand = 'Contrail MCP';
+				function rebrand() {
+					if (document.title.indexOf('Obot') !== -1) {
+						document.title = document.title.replace(/\bObot\b/g, brand);
+					}
+				}
+				new MutationObserver(rebrand).observe(document.head, {
+					childList: true,
+					subtree: true,
+					characterData: true
+				});
+			})();
+		</script>
 		<style>
 			#initial-loader {
 				position: fixed;
