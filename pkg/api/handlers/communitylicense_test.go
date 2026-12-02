@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	apitypes "github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
@@ -25,7 +25,7 @@ type fakeCommunityLicenseProvider struct {
 	key                string
 	configured         bool
 	valid              bool
-	entitlements       []string
+	entitlements       apitypes.Entitlements
 	licenseKeyError    error
 	validErrors        []error
 	entitlementsError  error
@@ -35,6 +35,7 @@ type fakeCommunityLicenseProvider struct {
 	lastInstalledKey   string
 	installedCommunity bool
 	validateError      error
+	airgap             bool
 }
 
 type fakeCommunityIssuer struct {
@@ -77,8 +78,28 @@ func (p *fakeCommunityLicenseProvider) install(key string, community bool) error
 	}
 	p.key = key
 	p.valid = true
-	p.entitlements = []string{license.CommunityEntitlement}
+	p.entitlements = apitypes.Entitlements{Community: true}
 	return nil
+}
+
+func (p *fakeCommunityLicenseProvider) SetLicenseFile(_ context.Context, contents string) error {
+	return p.install(contents, false)
+}
+
+func (p *fakeCommunityLicenseProvider) LicenseFile(context.Context) (bool, *time.Time, error) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	return false, nil, nil
+}
+
+func (p *fakeCommunityLicenseProvider) LicenseFileError() string {
+	return ""
+}
+
+func (p *fakeCommunityLicenseProvider) Airgap() bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	return p.airgap
 }
 
 func (p *fakeCommunityLicenseProvider) RemoveLicenseKey(context.Context) error {
@@ -100,10 +121,10 @@ func (p *fakeCommunityLicenseProvider) HasValidLicense(context.Context) (bool, e
 	return p.valid, nil
 }
 
-func (p *fakeCommunityLicenseProvider) Entitlements(context.Context) ([]string, error) {
+func (p *fakeCommunityLicenseProvider) Entitlements(context.Context) (apitypes.Entitlements, error) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	return slices.Clone(p.entitlements), p.entitlementsError
+	return p.entitlements, p.entitlementsError
 }
 
 func (i *fakeCommunityIssuer) Issue(ctx context.Context, request upgrade.CommunityLicenseRequest) (string, error) {
@@ -269,6 +290,16 @@ func TestCreateCommunityLicenseEligibility(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("air-gapped", func(t *testing.T) {
+		issuer := &fakeCommunityIssuer{key: "issued-key"}
+		handler := NewLicenseHandler(&fakeCommunityLicenseProvider{airgap: true}, issuer)
+		request, _ := communityAPIContext(t, `{"name":"Ada","email":"ada@example.com"}`)
+		requireHTTPError(t, handler.CreateCommunityLicense(request), http.StatusBadRequest)
+		if issuer.requestCount() != 0 {
+			t.Fatal("issuer was called for an air-gapped installation")
+		}
+	})
 }
 
 func TestCreateCommunityLicensePropagatesEligibilityLookupError(t *testing.T) {
@@ -331,10 +362,6 @@ func TestCreateCommunityLicensePropagatesStatusLookupErrors(t *testing.T) {
 			provider: &fakeCommunityLicenseProvider{licenseKeyError: statusErr},
 		},
 		{
-			name:     "valid license",
-			provider: &fakeCommunityLicenseProvider{validErrors: []error{nil, nil, statusErr}},
-		},
-		{
 			name:     "entitlements",
 			provider: &fakeCommunityLicenseProvider{entitlementsError: statusErr},
 		},
@@ -383,8 +410,8 @@ func TestCreateCommunityLicenseReplacesInvalidDatabaseKeyAndReturnsMaskedStatus(
 	if status.LicenseKey != "****12345678" || status.Source != "database" || !status.Enterprise {
 		t.Fatalf("status = %#v", status)
 	}
-	if len(status.Entitlements) != 1 || status.Entitlements[0] != license.CommunityEntitlement {
-		t.Fatalf("entitlements = %v", status.Entitlements)
+	if !status.Entitlements.Community {
+		t.Fatalf("entitlements = %+v", status.Entitlements)
 	}
 	responseBody := recorder.Body.String()
 	for _, sensitive := range []string{issuedKey, "Ada", "ada@example.com", "Analytical Engines"} {
@@ -480,7 +507,7 @@ func TestCreateCommunityLicenseSerializesRequestsAndAllowsRetry(t *testing.T) {
 	if issuer.requestCount() != 2 {
 		t.Fatalf("issuer calls after retry = %d", issuer.requestCount())
 	}
-	if !bytes.Contains(recorder.Body.Bytes(), []byte(`"enterprise":true`)) {
+	if !bytes.Contains(recorder.Body.Bytes(), []byte(`"licenseKey":"****12345678"`)) {
 		t.Fatalf("retry response = %s", recorder.Body.String())
 	}
 }

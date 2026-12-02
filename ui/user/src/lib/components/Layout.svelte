@@ -50,7 +50,7 @@
 	import { page } from '$app/state';
 	import { columnResize } from '$lib/actions/resize';
 	import Navbar from '$lib/components/Navbar.svelte';
-	import { COMMUNITY_ENTITLEMENT, ENTERPRISE_ENTITLEMENT, isSCIMView } from '$lib/constants';
+	import { isSCIMView } from '$lib/constants';
 	import {
 		initLayout as defaultInitLayout,
 		getLayout as defaultGetLayout,
@@ -67,6 +67,7 @@
 		appNotification as appNotificationStore
 	} from '$lib/stores';
 	import { adminConfigStore } from '$lib/stores/adminConfig.svelte';
+	import { canRegisterCommunity } from '$lib/stores/license.svelte';
 	import { resolve } from '$lib/url';
 	import { validateVersionUserLimit } from '$lib/utils';
 	import AppNotificationBanner from './AppNotificationBanner.svelte';
@@ -217,7 +218,9 @@
 	let hasLicenseEntitlementViolations = $derived(
 		(version.current.licenseEntitlementViolations?.length ?? 0) > 0
 	);
-	const isNearUserLimit = $derived(validateVersionUserLimit(version.current));
+	const isNearUserLimit = $derived(
+		validateVersionUserLimit(version.current) && !version.current.billingEnabled
+	);
 
 	let routes = $derived([
 		...(isAtLeastPoweruser || profile.current.hasAdminAccess?.()
@@ -259,8 +262,7 @@
 				{
 					id: 'models',
 					label: m.nav_llm_gateway(),
-					href: '/models',
-					beta: true
+					href: '/models'
 				},
 				...(version.current.engine === 'docker' ||
 				(version.current.engine === 'kubernetes' && version.current.claudeEnvironmentsEnabled)
@@ -334,6 +336,7 @@
 
 	let logoVariant = $derived.by(() => {
 		if (version.current.enterprise) return 'enterprise' as const;
+		if (version.current.billingEnabled) return 'default' as const;
 		return 'community' as const;
 	});
 	$effect(() => {
@@ -450,18 +453,17 @@
 	}
 
 	const hasCommunityOrEnterpriseLicense = $derived.by(() => {
-		if (version.current.enterprise || licenseStore.current.enterprise) return true;
-		const entitlements = [
-			...(licenseStore.current.entitlements ?? []),
-			...(version.current.licenseEntitlements ?? [])
-		];
-		return (
-			entitlements.includes(COMMUNITY_ENTITLEMENT) || entitlements.includes(ENTERPRISE_ENTITLEMENT)
-		);
+		// Obot Cloud is licensed by billing and never needs a community license.
+		if (version.current.billingEnabled) return true;
+		if (version.current.enterprise || version.current.community || licenseStore.current.enterprise)
+			return true;
+		const { community, enterprise } = licenseStore.current.entitlements;
+		return community || enterprise;
 	});
 
 	const canShowCommunitySignup = $derived.by(() => {
 		if (!(profile.current.isAdmin?.() || profile.current.isBootstrapUser?.())) return false;
+		if (!canRegisterCommunity(licenseStore.current)) return false;
 		if (hasCommunityOrEnterpriseLicense) return false;
 		if (!communitySignupBannerDismissed.isReady) return false;
 		return !isCommunitySignupDismissedForCurrentProfile();

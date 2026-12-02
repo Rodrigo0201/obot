@@ -22,6 +22,7 @@ import (
 
 	"github.com/obot-platform/obot/pkg/auth"
 	"github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/hash"
 	"github.com/obot-platform/obot/pkg/i18n"
 	"github.com/obot-platform/obot/pkg/system"
@@ -52,22 +53,28 @@ const (
 type Provider struct {
 	gatewayClient *client.Client
 	serverURL     string
-	throttle      *throttle
-	tokens        *tokenSigner
+	// crossOrigin rejects cross-origin logins.
+	crossOrigin http.CrossOriginProtection
+	throttle    *throttle
+	tokens      *tokenSigner
 }
 
-func New(gatewayClient *client.Client, serverURL string) (*Provider, error) {
+func New(gatewayClient *client.Client, serverURL, uiURL string) (*Provider, error) {
 	tokens, err := newTokenSigner()
 	if err != nil {
 		return nil, err
 	}
 
-	return &Provider{
+	p := &Provider{
 		gatewayClient: gatewayClient,
 		serverURL:     serverURL,
 		throttle:      newThrottle(),
 		tokens:        tokens,
-	}, nil
+	}
+	// The server URL is trusted, so that a login is accepted when a reverse proxy in front of Obot changes its Host
+	// header.
+	auth.TrustOrigins(&p.crossOrigin, serverURL, uiURL)
+	return p, nil
 }
 
 // Start serves the provider on a random loopback port and returns its URL.
@@ -96,7 +103,6 @@ func (p *Provider) Start(ctx context.Context) (url.URL, error) {
 		}
 	}()
 
-	go p.cleanupSessions(ctx)
 	go p.throttle.run(ctx)
 
 	u := url.URL{Scheme: "http", Host: listener.Addr().String()}
@@ -122,22 +128,6 @@ func (p *Provider) handler() http.Handler {
 	return mux
 }
 
-func (p *Provider) cleanupSessions(ctx context.Context) {
-	t := time.NewTicker(time.Hour)
-	defer t.Stop()
-	for {
-		if err := p.gatewayClient.DeleteExpiredLocalAuthSessions(ctx); err != nil {
-			slog.Warn("failed to clean up expired local auth sessions", "error", err)
-		}
-
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
 // start redirects to the login form in the UI, preserving the post-login redirect target.
 func (p *Provider) start(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, LoginPath+"?rd="+url.QueryEscape(auth.SafeRedirectPath(r.URL.Query().Get("rd"))), http.StatusFound)
@@ -157,9 +147,7 @@ func (p *Provider) login(w http.ResponseWriter, r *http.Request) {
 
 	rd := auth.SafeRedirectPath(r.FormValue("rd"))
 
-	// Reject cross-origin logins. Browsers always send Origin on POST, so this blocks login CSRF
-	// without requiring the login form to carry a token.
-	if !sameOrigin(r) {
+	if err := p.checkLoginOrigin(r); err != nil {
 		http.Error(w, i18n.Text(locale, "local_login_cross_origin"), http.StatusForbidden)
 		return
 	}
@@ -211,16 +199,9 @@ func (p *Provider) login(w http.ResponseWriter, r *http.Request) {
 
 	p.throttle.succeeded(email)
 
-	token, err := generateToken()
+	token, expiresAt, err := p.StartSession(r.Context(), user.ID)
 	if err != nil {
-		slog.Error("failed to generate session token", "error", err)
-		http.Error(w, i18n.Text(locale, "internal_server_error"), http.StatusInternalServerError)
-		return
-	}
-
-	expiresAt := time.Now().Add(sessionDuration)
-	if err := p.gatewayClient.CreateLocalAuthSession(r.Context(), hash.String(token), user.ID, expiresAt); err != nil {
-		slog.Error("failed to create local auth session", "error", err)
+		slog.Error("failed to start local auth session", "error", err)
 		http.Error(w, i18n.Text(locale, "internal_server_error"), http.StatusInternalServerError)
 		return
 	}
@@ -241,15 +222,42 @@ func (p *Provider) ActivateInitialOwner(ctx context.Context, setupToken string) 
 		return "", time.Time{}, gorm.ErrRecordNotFound
 	}
 
-	token, err := generateToken()
+	token, expiresAt, err := newSessionToken()
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	expiresAt := time.Now().Add(sessionDuration)
 	if _, err := p.gatewayClient.ActivateLocalAuthUser(ctx, hash.String(setupToken), hash.String(token), expiresAt); err != nil {
 		return "", time.Time{}, err
 	}
 	return token, expiresAt, nil
+}
+
+// StartSession creates a session for the local user and returns the token to hand to the browser
+// as its session cookie. Only the token's hash is stored.
+func (p *Provider) StartSession(ctx context.Context, userID uint) (string, time.Time, error) {
+	token, expiresAt, err := newSessionToken()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if err := p.gatewayClient.CreateLocalAuthSession(ctx, hash.String(token), userID, expiresAt); err != nil {
+		return "", time.Time{}, fmt.Errorf("failed to create local auth session: %w", err)
+	}
+	return token, expiresAt, nil
+}
+
+// Identity returns the identity that signing in with the local account for email produces. It must
+// match what the auth proxy builds from this provider's session state (see getState here and
+// authenticateRequest in pkg/proxy/proxy.go), so that an identity ensured ahead of the first
+// sign-in is the one that sign-in finds.
+func Identity(email string) *types.Identity {
+	email = client.NormalizeEmail(email)
+	return &types.Identity{
+		Email:                 email,
+		ProviderUsername:      email,
+		ProviderUserID:        email,
+		AuthProviderName:      ProviderName,
+		AuthProviderNamespace: system.DefaultNamespace,
+	}
 }
 
 func (p *Provider) SetSessionCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
@@ -383,23 +391,23 @@ func (p *Provider) secureCookies() bool {
 	return strings.HasPrefix(p.serverURL, "https://")
 }
 
-// sameOrigin reports whether the request was initiated by the page it claims to come from.
-// Requests without an Origin or Referer (curl, tests) are allowed: CSRF requires a browser.
-func sameOrigin(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		origin = r.Header.Get("Referer")
-	}
-	if origin == "" {
-		return true
-	}
-
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
+// checkLoginOrigin returns an error if r is a cross-origin request. Browsers send Origin or
+// Sec-Fetch-Site on POST, but one that a privacy setting or extension stripped them from may still
+// send Referer, whose origin is checked instead. A request with none of them, such as from curl or
+// tests, is allowed: CSRF requires a browser.
+func (p *Provider) checkLoginOrigin(r *http.Request) error {
+	referer := r.Header.Get("Referer")
+	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" || referer == "" {
+		return p.crossOrigin.Check(r)
 	}
 
-	return u.Host == r.Host
+	u, err := url.Parse(referer)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("invalid Referer")
+	}
+	withOrigin := r.Clone(r.Context())
+	withOrigin.Header.Set("Origin", u.Scheme+"://"+u.Host)
+	return p.crossOrigin.Check(withOrigin)
 }
 
 func cookieValue(header map[string][]string, name string) string {
@@ -410,6 +418,15 @@ func cookieValue(header map[string][]string, name string) string {
 		return ""
 	}
 	return cookie.Value
+}
+
+// newSessionToken returns a new session token and the time the session it starts expires.
+func newSessionToken() (string, time.Time, error) {
+	token, err := generateToken()
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("failed to generate session token: %w", err)
+	}
+	return token, time.Now().Add(sessionDuration), nil
 }
 
 func generateToken() (string, error) {

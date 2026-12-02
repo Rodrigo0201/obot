@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	gatewayllmaudit "github.com/obot-platform/obot/pkg/gateway/llmaudit"
 	"github.com/obot-platform/obot/pkg/gateway/types"
 	"gorm.io/gorm"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -29,11 +28,12 @@ var (
 )
 
 type llmAuditEntry struct {
-	log            types.LLMAuditLog
-	responseStream []byte
+	log types.LLMAuditLog
 }
 
 type LLMAuditLogOptions struct {
+	ScheduledExport *AuditLogExportQuery
+
 	WithSensitiveFields bool
 	HideModelsRequests  bool
 	APIKeyID            []uint
@@ -62,7 +62,7 @@ func (c *Client) LLMAuditLogEnabled() bool {
 	return c != nil && c.llmAuditEnabled
 }
 
-func (c *Client) LogLLMAuditEntry(auditLog types.LLMAuditLog, responseStream []byte) {
+func (c *Client) LogLLMAuditEntry(auditLog types.LLMAuditLog) {
 	if !c.LLMAuditLogEnabled() {
 		return
 	}
@@ -74,7 +74,7 @@ func (c *Client) LogLLMAuditEntry(auditLog types.LLMAuditLog, responseStream []b
 	// Never let audit logging block an LLM request. A full channel means the
 	// writer is behind for long enough that keeping request latency matters more.
 	select {
-	case c.llmAuditEntries <- llmAuditEntry{log: auditLog, responseStream: responseStream}:
+	case c.llmAuditEntries <- llmAuditEntry{log: auditLog}:
 	default:
 		slog.Warn("dropping LLM audit log: buffer is full")
 	}
@@ -97,8 +97,10 @@ func (c *Client) GetLLMAuditLogs(ctx context.Context, opts LLMAuditLogOptions) (
 	}
 
 	var total int64
-	if err := db.Count(&total).Error; err != nil {
-		return nil, 0, err
+	if opts.ScheduledExport == nil {
+		if err := db.Count(&total).Error; err != nil {
+			return nil, 0, err
+		}
 	}
 
 	if opts.Limit > 0 {
@@ -128,6 +130,9 @@ func (c *Client) GetLLMAuditLogs(ctx context.Context, opts LLMAuditLogOptions) (
 	sortOrder := "DESC"
 	if opts.SortOrder == "asc" {
 		sortOrder = "ASC"
+	}
+	if opts.ScheduledExport != nil {
+		sortBy, sortOrder = "id", "ASC"
 	}
 	db = db.Order(sortBy + " " + sortOrder)
 	if err := db.Find(&logs).Error; err != nil {
@@ -287,11 +292,15 @@ func applyLLMAuditLogOptions(db *gorm.DB, opts LLMAuditLogOptions) *gorm.DB {
 	if len(opts.MessagePolicyTriggered) > 0 {
 		db = db.Where("message_policy_triggered IN (?)", opts.MessagePolicyTriggered)
 	}
-	if !opts.StartTime.IsZero() {
-		db = db.Where("created_at >= ?", opts.StartTime.UTC())
-	}
-	if !opts.EndTime.IsZero() {
-		db = db.Where("created_at < ?", opts.EndTime.UTC())
+	if opts.ScheduledExport != nil {
+		db = applyScheduledAuditLogQuery(db, opts.ScheduledExport, opts.StartTime, opts.EndTime)
+	} else {
+		if !opts.StartTime.IsZero() {
+			db = db.Where("created_at >= ?", opts.StartTime.UTC())
+		}
+		if !opts.EndTime.IsZero() {
+			db = db.Where("created_at < ?", opts.EndTime.UTC())
+		}
 	}
 	return db
 }
@@ -366,21 +375,8 @@ func (c *Client) persistLLMAuditLogs(ctx context.Context, entries []llmAuditEntr
 	for i, entry := range entries {
 		logs[i] = entry.log
 		logs[i].CreatedAt = logs[i].CreatedAt.UTC()
-		aggregateLLMAuditResponse(&logs[i], entry.responseStream)
 	}
 	return c.insertLLMAuditLogs(ctx, logs)
-}
-
-func aggregateLLMAuditResponse(log *types.LLMAuditLog, responseStream []byte) {
-	if log == nil || len(responseStream) == 0 {
-		return
-	}
-	accumulator := gatewayllmaudit.NewResponseAccumulator(log.ModelProvider, log.RequestPath)
-	accumulator.Write(responseStream)
-	log.ResponseBody = accumulator.JSON()
-	if log.ResponseID == "" {
-		log.ResponseID = accumulator.ResponseID()
-	}
 }
 
 func (c *Client) insertLLMAuditLogs(ctx context.Context, logs []types.LLMAuditLog) error {

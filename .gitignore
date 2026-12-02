@@ -82,3 +82,9 @@ __pycache__/
 # Model data downloaded at build time (see pkg/modeldata/data/README.md)
 /pkg/modeldata/data/*.json.gz
 /pkg/modeldata/data/generated
+
+# SBOMs generated during build/release
+.release-sboms/
+
+# Image list generated during release
+.release-images/

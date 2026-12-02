@@ -1,9 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"time"
 
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
@@ -19,6 +22,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/util/retry"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	// staticConfigurationUndoTimeout bounds putting a vMCP's stored configuration back after a failed update, which
+	// doesn't stop when the request's context does.
+	staticConfigurationUndoTimeout = 10 * time.Second
 )
 
 type VMCPHandler struct {
@@ -41,7 +50,7 @@ func (*VMCPHandler) List(req api.Context) error {
 		return fmt.Errorf("failed to list VMCPs: %w", err)
 	}
 
-	all := (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true"
+	all := req.UserCanViewAdmin() && req.URL.Query().Get("all") == "true"
 	minimal := req.URL.Query().Get("minimal") == "true"
 
 	instances, err := vmcpconfig.FindInstances(req.Context(), req.Storage, req.Namespace(), req.User.GetUID())
@@ -119,9 +128,9 @@ func (*VMCPHandler) Get(req api.Context) error {
 
 // vmcpForUser limits a shared VMCP to the components, tools, and profiles that
 // apply to the requesting user. Administrators and personal owners manage the definition,
-// and auditors review it, so they see all of it.
+// and admin read-only users and auditors review it, so they see all of it.
 func vmcpForUser(req api.Context, vmcp v1.VMCP) v1.VMCP {
-	if req.UserIsAuditor() || authz.UserCanManageVMCP(req.User, &vmcp) {
+	if req.UserCanViewAdmin() || authz.UserCanManageVMCP(req.User, &vmcp) {
 		return vmcp
 	}
 
@@ -259,11 +268,14 @@ func (h *VMCPHandler) Update(req api.Context) error {
 
 	credentialContext := vmcpconfig.StaticConfigurationCredentialContext(vmcp.Name)
 	credentialName := vmcpconfig.StaticConfigurationCredentialName(&vmcp)
+	// What the stored vMCP publishes now. If it still does after a failed update, no other update published since.
+	publishedHash := vmcp.Spec.StaticConfigurationHash
 
 	cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credentialContext}, credentialName)
 	if err != nil && !errors.As(err, &gclient.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to reveal VMCP static configuration: %w", err)
 	}
+	hadCredential := err == nil
 
 	staticConfiguration := vmcpconfig.ExtractStaticConfiguration(&manifest, cred.Secrets)
 	vmcp.Spec.Manifest = manifest
@@ -282,7 +294,37 @@ func (h *VMCPHandler) Update(req api.Context) error {
 			return fmt.Errorf("failed to store VMCP static configuration: %w", err)
 		}
 		if err := req.Update(&vmcp); err != nil {
-			return fmt.Errorf("failed to update VMCP: %w", err)
+			err = fmt.Errorf("failed to update VMCP: %w", err)
+
+			// The vMCP wasn't updated, so undo the credential write, even if the caller has gone away.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), staticConfigurationUndoTimeout)
+			defer cancel()
+
+			// Check what the stored vMCP publishes first. If another update published its configuration since this
+			// one read the vMCP, the credential may be its own, so leave it. A conflict with a write that published
+			// nothing, like a controller's status update, is undone.
+			var stored v1.VMCP
+			if getErr := req.Storage.Get(ctx, kclient.ObjectKeyFromObject(&vmcp), &stored); getErr != nil {
+				// A deleted vMCP has nothing left to undo.
+				return errors.Join(err, kclient.IgnoreNotFound(getErr))
+			}
+			if stored.Spec.StaticConfigurationHash != publishedHash {
+				return err
+			}
+
+			var cleanupErr error
+			if hadCredential {
+				// Put back what was stored.
+				cleanupErr = req.GatewayClient.UpsertCredential(ctx, gatewaytypes.Credential{
+					Context: credentialContext,
+					Name:    credentialName,
+					Secrets: cred.Secrets,
+				})
+			} else {
+				// Nothing was stored before, remove what this update stored.
+				_, cleanupErr = req.GatewayClient.DeleteCredential(ctx, credentialContext, credentialName)
+			}
+			return errors.Join(err, cleanupErr)
 		}
 		return nil
 	}); err != nil {
@@ -332,6 +374,7 @@ func releaseOutdatedLegacyComponents(req api.Context, vmcp v1.VMCP) error {
 	if err := req.List(&instances, kclient.MatchingFields{"spec.manifest.vmcpID": vmcp.Name}); err != nil {
 		return err
 	}
+	var refusal string
 	for i := range instances.Items {
 		instance := &instances.Items[i]
 		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
@@ -347,9 +390,17 @@ func releaseOutdatedLegacyComponents(req api.Context, vmcp v1.VMCP) error {
 			}
 			return err
 		})
+		if refused, ok := mcp.ComputeLimitRefusal(err); ok {
+			// Keep releasing the others. This connection keeps its snapshot until there's room.
+			refusal = refused
+			continue
+		}
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to update VMCP instance %q: %w", instance.Name, err)
 		}
+	}
+	if refusal != "" {
+		return types.NewErrHTTP(http.StatusPaymentRequired, "The vMCP was updated, but some of its connections keep their current versions. "+refusal)
 	}
 	return nil
 }
@@ -383,17 +434,55 @@ func (*VMCPHandler) Reveal(req api.Context) error {
 		return fmt.Errorf("failed to get VMCP: %w", err)
 	}
 
-	credential, err := req.GatewayClient.RevealCredential(req.Context(),
-		[]string{vmcpconfig.StaticConfigurationCredentialContext(vmcp.Name)},
-		vmcpconfig.StaticConfigurationCredentialName(&vmcp),
-	)
+	secrets, err := readVMCPStaticConfiguration(req, &vmcp)
 	if err != nil {
-		if _, ok := errors.AsType[gclient.CredentialNotFoundError](err); !ok {
-			return fmt.Errorf("failed to reveal VMCP configuration: %w", err)
-		}
+		return fmt.Errorf("failed to reveal VMCP configuration: %w", err)
 	}
 
-	return req.Write(vmcpConfiguration(vmcp.Spec.Manifest.Components, credential.Secrets, types.VMCPConfigurationPolicyFixed))
+	return req.Write(vmcpConfiguration(vmcp.Spec.Manifest.Components, secrets, types.VMCPConfigurationPolicyFixed))
+}
+
+func (*VMCPHandler) ConfigurationPresence(req api.Context) error {
+	var vmcp v1.VMCP
+	if err := req.Get(&vmcp, req.PathValue("vmcp_id")); err != nil {
+		return fmt.Errorf("failed to get VMCP: %w", err)
+	}
+
+	componentID := req.PathValue("component_id")
+	index := slices.IndexFunc(vmcp.Spec.Manifest.Components, func(component types.VMCPComponent) bool {
+		return component.ID == componentID
+	})
+	if index < 0 {
+		return types.NewErrNotFound("VMCP component %q not found", componentID)
+	}
+
+	secrets, err := readVMCPStaticConfiguration(req, &vmcp)
+	if err != nil {
+		return fmt.Errorf("failed to check VMCP configuration presence: %w", err)
+	}
+
+	// Only list keys from the current component's fixed policies. The credential may still
+	// contain values for a policy or component that was removed.
+	presence := types.VMCPConfigurationPresence{ConfiguredFields: []string{}}
+	for _, policy := range vmcp.Spec.Manifest.Components[index].Configuration {
+		if policy.Policy == types.VMCPConfigurationPolicyFixed && policy.SecretBinding == nil &&
+			secrets[vmcpconfig.ConfigurationKey(componentID, policy.Key)] != "" {
+			presence.ConfiguredFields = append(presence.ConfiguredFields, policy.Key)
+		}
+	}
+	req.ResponseWriter.Header().Set("Cache-Control", "no-store")
+	return req.Write(presence)
+}
+
+func readVMCPStaticConfiguration(req api.Context, vmcp *v1.VMCP) (map[string]string, error) {
+	credential, err := req.GatewayClient.RevealCredential(req.Context(),
+		[]string{vmcpconfig.StaticConfigurationCredentialContext(vmcp.Name)},
+		vmcpconfig.StaticConfigurationCredentialName(vmcp),
+	)
+	if _, ok := errors.AsType[gclient.CredentialNotFoundError](err); ok {
+		return nil, nil
+	}
+	return credential.Secrets, err
 }
 
 func (*VMCPHandler) Deconfigure(req api.Context) error {

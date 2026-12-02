@@ -24,7 +24,6 @@ import (
 	"github.com/obot-platform/obot/pkg/auth"
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/gateway/server/dispatcher"
-	"github.com/obot-platform/obot/pkg/license"
 	"github.com/obot-platform/obot/pkg/llmengine"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
@@ -48,10 +47,10 @@ var (
 )
 
 type Handler struct {
-	gatewayClient   *gateway.Client
-	dispatcher      *dispatcher.Dispatcher
-	licenseProvider *license.Provider
-	registryPaths   []string
+	gatewayClient       *gateway.Client
+	dispatcher          *dispatcher.Dispatcher
+	entitlementProvider gateway.EntitlementProvider
+	registryPaths       []string
 }
 
 type providerFromFile[T types.ModelProviderManifest | types.AuthProviderManifest] struct {
@@ -63,14 +62,15 @@ type providerFromFile[T types.ModelProviderManifest | types.AuthProviderManifest
 // providers, such as the LLM gateway.
 type upstreamProviderLister interface {
 	ConfiguredProviders(ctx context.Context) ([]string, error)
+	UnavailableModels(ctx context.Context, ids []string) (map[string]bool, error)
 }
 
-func New(gatewayClient *gateway.Client, dispatcher *dispatcher.Dispatcher, licenseProvider *license.Provider, registryPaths []string) *Handler {
+func New(gatewayClient *gateway.Client, dispatcher *dispatcher.Dispatcher, entitlementProvider gateway.EntitlementProvider, registryPaths []string) *Handler {
 	return &Handler{
-		gatewayClient:   gatewayClient,
-		dispatcher:      dispatcher,
-		licenseProvider: licenseProvider,
-		registryPaths:   registryPaths,
+		gatewayClient:       gatewayClient,
+		dispatcher:          dispatcher,
+		entitlementProvider: entitlementProvider,
+		registryPaths:       registryPaths,
 	}
 }
 
@@ -269,10 +269,10 @@ func (h *Handler) PollRegistries(ctx context.Context, c kclient.Client) {
 
 func (h *Handler) SetAuthProviderConfiguredStatus(req router.Request, _ router.Response) error {
 	authProvider := req.Object.(*v1.AuthProvider)
-	return SetAuthProviderConfiguredStatus(req.Ctx, h.gatewayClient, h.licenseProvider, authProvider)
+	return SetAuthProviderConfiguredStatus(req.Ctx, h.gatewayClient, h.entitlementProvider, authProvider)
 }
 
-func SetAuthProviderConfiguredStatus(ctx context.Context, gatewayClient *gateway.Client, licenseProvider *license.Provider, authProvider *v1.AuthProvider) error {
+func SetAuthProviderConfiguredStatus(ctx context.Context, gatewayClient *gateway.Client, entitlementProvider gateway.EntitlementProvider, authProvider *v1.AuthProvider) error {
 	var (
 		configured          = true
 		missingConfigParams []string
@@ -295,7 +295,7 @@ func SetAuthProviderConfiguredStatus(ctx context.Context, gatewayClient *gateway
 			return err
 		}
 
-		providerStatus, err := providers.AuthProviderStatus(ctx, *authProvider, cred.Secrets, conn, licenseProvider)
+		providerStatus, err := providers.AuthProviderStatus(ctx, *authProvider, cred.Secrets, conn, entitlementProvider)
 		if err != nil {
 			return err
 		}
@@ -323,6 +323,20 @@ func (h *Handler) SetModelProviderConfiguredStatus(req router.Request, _ router.
 	modelProvider.Status.Configured = builtin.HasUpstreamProviders(req.Ctx)
 	modelProvider.Status.MissingConfigurationParameters = nil
 	modelProvider.Status.ObservedGeneration = modelProvider.Generation
+	return nil
+}
+
+// RefreshAzureDeployments runs only on the leader router, before model back-population.
+// Runtime configuration application remains on the every-replica router.
+func (h *Handler) RefreshAzureDeployments(req router.Request, _ router.Response) error {
+	modelProvider := req.Object.(*v1.ModelProvider)
+	builtin, ok := h.dispatcher.BuiltinModelProvider(modelProvider.Namespace, modelProvider.Name)
+	if !ok || !builtin.Ready() {
+		return nil
+	}
+	if refresher, ok := builtin.(interface{ RefreshAzureDeployments(context.Context) error }); ok {
+		return refresher.RefreshAzureDeployments(req.Ctx)
+	}
 	return nil
 }
 
@@ -444,16 +458,20 @@ func BackPopulateModels(ctx context.Context, client kclient.Client, dispatcher *
 		models = append(models, kept...)
 	}
 
-	if err = apply.New(client).Apply(ctx, modelProvider, models...); err != nil {
+	// Include both resource types even when filtering leaves no desired models.
+	if err := apply.New(client).WithPruneTypes(&v1.Model{}, &v1.ModelInfo{}).Apply(ctx, modelProvider, models...); err != nil {
 		return fmt.Errorf("failed to create models for model provider %q: %w", modelProvider.Name, err)
+	}
+	if modelProvider.Name == system.LLMGatewayModelProvider {
+		// Only published destinations may be referenced by defaults and Profiles.
+		if err := llmengine.MigrateLegacyModels(ctx, client, modelProvider); err != nil {
+			return fmt.Errorf("failed to migrate legacy model references: %w", err)
+		}
 	}
 	slog.Info("Back-populated models for model provider", "provider", modelProvider.Name, "models", len(models))
 
 	if modelProvider.Name == system.LLMGatewayModelProvider {
-		// Move what refers to legacy providers' models over to the models just synced.
-		if err := llmengine.MigrateLegacyModels(ctx, client, llmengine.LegacyImportDone(modelProvider)); err != nil {
-			slog.Warn("failed to migrate legacy models to the LLM gateway", "error", err)
-		}
+		// Stored legacy defaults migrate before unset defaults are filled.
 		if err := llmengine.FillDefaultModelAliases(ctx, client); err != nil {
 			slog.Warn("failed to set default model aliases", "error", err)
 		}
@@ -466,11 +484,19 @@ func BackPopulateModels(ctx context.Context, client kclient.Client, dispatcher *
 // still configured but are missing from a listing: a provider whose list call fails (an
 // outage, an expired key) lists nothing, and syncing without its models would delete them,
 // and with them the default model aliases, access policies and edits that refer to them.
-// Only removing a provider removes its models.
+// Confirmed-unavailable models are removed even when their provider lists nothing.
 func unlistedProviderModels(ctx context.Context, client kclient.Client, lister upstreamProviderLister, listed *openai.ModelsList, existing []v1.Model) ([]kclient.Object, error) {
 	configured, err := lister.ConfiguredProviders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list upstream providers: %w", err)
+	}
+	ids := make([]string, 0, len(existing))
+	for _, model := range existing {
+		ids = append(ids, model.Spec.Manifest.TargetModel)
+	}
+	unavailable, err := lister.UnavailableModels(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check model availability: %w", err)
 	}
 	listedProviders := map[string]bool{}
 	for _, m := range listed.Models {
@@ -480,7 +506,7 @@ func unlistedProviderModels(ctx context.Context, client kclient.Client, lister u
 	var kept []kclient.Object
 	for _, m := range existing {
 		provider, _, _ := strings.Cut(m.Spec.Manifest.TargetModel, "/")
-		if listedProviders[provider] || !slices.Contains(configured, provider) {
+		if listedProviders[provider] || !slices.Contains(configured, provider) || unavailable[m.Spec.Manifest.TargetModel] {
 			continue
 		}
 		kept = append(kept, &v1.Model{Namespace: m.Namespace, Name: m.Name, Spec: m.Spec})

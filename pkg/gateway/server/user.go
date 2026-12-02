@@ -67,11 +67,12 @@ func (s *Server) getUsers(apiContext api.Context) error {
 		return fmt.Errorf("failed to get users: %v", err)
 	}
 
-	// Filter out bootstrap user and collect valid users with their IDs
+	// Collect valid users with their IDs. Requiring an email (or the internal flag) also filters out the bootstrap
+	// user, which has neither. Don't filter by username: any user can rename themself to "bootstrap".
 	validUsers := make([]types.User, 0, len(users))
 	userIDs := make([]uint, 0, len(users))
 	for _, user := range users {
-		if user.Username != system.BootstrapName && (user.Email != "" || user.Internal) {
+		if user.Email != "" || user.Internal {
 			validUsers = append(validUsers, user)
 			userIDs = append(userIDs, user.ID)
 		}
@@ -228,8 +229,6 @@ func (s *Server) updateUser(apiContext api.Context) error {
 			status = http.StatusBadRequest
 		} else if loe := (*client.LastOwnerError)(nil); errors.As(err, &loe) {
 			status = http.StatusBadRequest
-		} else if ae := (*client.AlreadyExistsError)(nil); errors.As(err, &ae) {
-			status = http.StatusConflict
 		} else if _, ok := errors.AsType[*client.SCIMManagedUserError](err); ok {
 			// As for a deletion: the identity provider manages the user.
 			status = http.StatusConflict
@@ -558,7 +557,7 @@ func trimUser(u types.User) types2.User {
 func userIsBasicOrPower(u user.Info) bool {
 	for _, group := range u.GetGroups() {
 		switch group {
-		case types2.GroupPowerUserPlus, types2.GroupAuditor, types2.GroupAdmin, types2.GroupOwner:
+		case types2.GroupPowerUserPlus, types2.GroupAuditor, types2.GroupAdminReadonly, types2.GroupAdmin, types2.GroupOwner:
 			return false
 		}
 	}

@@ -23,6 +23,7 @@ import (
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/git"
 	"github.com/obot-platform/obot/pkg/gitcredential"
+	"github.com/obot-platform/obot/pkg/imageregistry"
 	"github.com/obot-platform/obot/pkg/mcp"
 	catalogvalidation "github.com/obot-platform/obot/pkg/mcpcatalog"
 	"github.com/obot-platform/obot/pkg/openapi"
@@ -68,6 +69,7 @@ type Handler struct {
 	maxRepoSizeMB             int
 	defaultCatalogPath        string
 	defaultSystemCatalogPath  string
+	imageRegistry             string
 	httpClient                *http.Client
 	gatewayClient             *gclient.Client
 	accessControlRuleHelper   *accesscontrolrule.Helper
@@ -87,7 +89,7 @@ type userInfo struct {
 // the controller schedules the next periodic sync once it starts.
 type discardResponse struct{}
 
-func New(defaultCatalogPath, defaultSystemCatalogPath string, gatewayClient *gclient.Client, accessControlRuleHelper *accesscontrolrule.Helper, mcpSessionManager *mcp.SessionManager, maxRepoSizeMB int) *Handler {
+func New(defaultCatalogPath, defaultSystemCatalogPath, imageRegistry string, gatewayClient *gclient.Client, accessControlRuleHelper *accesscontrolrule.Helper, mcpSessionManager *mcp.SessionManager, maxRepoSizeMB int) *Handler {
 	remoteURLValidationConfig := mcpSessionManager.RemoteMCPURLValidationConfig()
 	validationOptions := mcpSessionManager.ValidationOptions()
 	safeHTTPOptions := remoteURLValidationConfig.SafeHTTPOptions()
@@ -96,6 +98,7 @@ func New(defaultCatalogPath, defaultSystemCatalogPath string, gatewayClient *gcl
 		maxRepoSizeMB:             maxRepoSizeMB,
 		defaultCatalogPath:        defaultCatalogPath,
 		defaultSystemCatalogPath:  defaultSystemCatalogPath,
+		imageRegistry:             imageRegistry,
 		gatewayClient:             gatewayClient,
 		httpClient:                safehttp.NewClient(safeHTTPOptions),
 		accessControlRuleHelper:   accessControlRuleHelper,
@@ -211,8 +214,17 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 	// delete a freshly detached entry
 	app := apply.New(req.Client).WithOwnerSubContext(fmt.Sprintf("catalog-%s", mcpCatalog.Name)).WithNoPrune()
 	applyObjects := func() error {
-		if err := app.Apply(req.Ctx, mcpCatalog, toAdd...); err != nil {
+		refused, err := applyWithinLimits(req.Ctx, app, mcpCatalog, toAdd)
+		if err != nil {
 			return err
+		}
+		if len(refused) > 0 {
+			for sourceURL, errMsg := range refused {
+				addSyncError(mcpCatalog.Status.SyncErrors, sourceURL, errMsg)
+			}
+			if err := req.Client.Status().Update(req.Ctx, mcpCatalog); err != nil {
+				return fmt.Errorf("failed to update catalog status: %w", err)
+			}
 		}
 		if forceSync {
 			delete(mcpCatalog.Annotations, v1.MCPCatalogSyncAnnotation)
@@ -272,6 +284,43 @@ func (h *Handler) SyncNow(ctx context.Context, client kclient.WithWatch, key kcl
 		Name:      key.Name,
 		Key:       key.String(),
 	}, discardResponse{})
+}
+
+// applyWithinLimits applies the catalog's objects. Storage refuses a vMCP that takes compute past the entitlements'
+// limits. It returns why vMCPs were left out, by source. A vMCP left out keeps its current version, since the apply
+// doesn't prune.
+func applyWithinLimits(ctx context.Context, app apply.Apply, catalog *v1.MCPCatalog, objs []kclient.Object) (map[string]string, error) {
+	err := app.Apply(ctx, catalog, objs...)
+	if _, ok := mcp.ComputeLimitRefusal(err); !ok {
+		return nil, err
+	}
+
+	// Some vMCP doesn't fit. Apply each one on its own to find which, after everything else.
+	var (
+		others []kclient.Object
+		vmcps  []*v1.VMCP
+	)
+	for _, obj := range objs {
+		if vmcp, ok := obj.(*v1.VMCP); ok {
+			vmcps = append(vmcps, vmcp)
+		} else {
+			others = append(others, obj)
+		}
+	}
+	if err := app.Apply(ctx, catalog, others...); err != nil {
+		return nil, err
+	}
+
+	refused := make(map[string]string)
+	for _, vmcp := range vmcps {
+		err := app.Apply(ctx, catalog, vmcp)
+		if refusal, ok := mcp.ComputeLimitRefusal(err); ok {
+			addSyncError(refused, vmcp.Spec.SourceURL, fmt.Sprintf("vMCP %s: %s", vmcp.Name, refusal))
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return refused, nil
 }
 
 func addSyncError(syncErrors map[string]string, sourceURL, errMsg string) {
@@ -571,6 +620,9 @@ func (h *Handler) readSystemMCPCatalog(ctx context.Context, catalogName, sourceU
 		}
 
 		catalogvalidation.NormalizeSystemManifest(&entry)
+		if entry.ContainerizedConfig != nil {
+			entry.ContainerizedConfig.Image = imageregistry.Rewrite(entry.ContainerizedConfig.Image, h.imageRegistry)
+		}
 		if err := mcp.ValidateSystemMCPServerCatalogEntryManifest(ctx, entry, mcp.ValidationOptions{}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to validate system catalog entry %s: %w", entry.Name, err))
 			continue
@@ -878,7 +930,12 @@ func (h *Handler) SetUpDefaultMCPCatalog(ctx context.Context, c kclient.Client) 
 		if i := slices.IndexFunc(existing.Spec.SourceURLs, func(url string) bool {
 			return url == "https://github.com/obot-platform/mcp-catalog"
 		}); i >= 0 {
-			existing.Spec.SourceURLs[i] = h.defaultCatalogPath
+			// Without a default path, as in air-gap mode, drop the old source rather than leave an empty one.
+			if h.defaultCatalogPath == "" {
+				existing.Spec.SourceURLs = slices.Delete(existing.Spec.SourceURLs, i, i+1)
+			} else {
+				existing.Spec.SourceURLs[i] = h.defaultCatalogPath
+			}
 			// Resync now so entries do not keep reporting the old source until the hourly sync.
 			if existing.Annotations == nil {
 				existing.Annotations = make(map[string]string, 1)
@@ -921,7 +978,11 @@ func (h *Handler) SetUpDefaultSystemMCPCatalog(ctx context.Context, c kclient.Cl
 		if i := slices.IndexFunc(existing.Spec.SourceURLs, func(url string) bool {
 			return url == "https://github.com/obot-platform/system-mcp-catalog"
 		}); i >= 0 {
-			existing.Spec.SourceURLs[i] = h.defaultSystemCatalogPath
+			if h.defaultSystemCatalogPath == "" {
+				existing.Spec.SourceURLs = slices.Delete(existing.Spec.SourceURLs, i, i+1)
+			} else {
+				existing.Spec.SourceURLs[i] = h.defaultSystemCatalogPath
+			}
 			// Resync now so entries do not keep reporting the old source until the hourly sync.
 			if existing.Annotations == nil {
 				existing.Annotations = make(map[string]string, 1)

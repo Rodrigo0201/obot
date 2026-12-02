@@ -118,6 +118,7 @@ import type {
 	OAuthToken,
 	AppPreferencesManifest,
 	AppNotificationManifest,
+	BillingSession,
 	License,
 	LicenseManifest,
 	CommunityLicenseEnrollment,
@@ -361,6 +362,14 @@ export async function configureAuthProvider(
 	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<void> {
 	await doPost(`/auth-providers/${authProviderID}/configure`, envs, opts);
+}
+
+export async function getAuthProviderConfiguration(
+	authProviderID: string
+): Promise<Record<string, string>> {
+	return (await doGet(`/auth-providers/${encodeURIComponent(authProviderID)}/configuration`, {
+		dontLogErrors: true
+	})) as Record<string, string>;
 }
 
 export async function revealAuthProvider(
@@ -1782,6 +1791,16 @@ export async function confirmTempUserAsOwner(email: string) {
 	return response;
 }
 
+export async function createLocalOwner(email: string, password: string) {
+	return (await doPost(
+		'/setup/local-owner',
+		{ email, password },
+		{
+			dontLogErrors: true
+		}
+	)) as { email: string; redirect: string };
+}
+
 export async function cancelTempLogin() {
 	await doPost(
 		'/setup/cancel-temp-login',
@@ -2274,6 +2293,10 @@ export async function updateLicense(
 	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<License> {
 	return (await doPut('/license', manifest, opts)) as License;
+}
+
+export async function manageBilling(opts?: { dontLogErrors?: boolean }): Promise<BillingSession> {
+	return (await doPost('/license/manage', {}, opts)) as BillingSession;
 }
 
 export async function createCommunityLicense(

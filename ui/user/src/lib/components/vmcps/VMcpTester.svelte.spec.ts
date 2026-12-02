@@ -1,5 +1,4 @@
 import { page as appPage } from '$app/state';
-import { COMMUNITY_ENTITLEMENT } from '$lib/constants';
 import { type VMCP, type VMCPInstance } from '$lib/services';
 import { vmcpInstances } from '$lib/stores';
 import { goto, replaceState } from '$lib/url';
@@ -254,6 +253,24 @@ describe('VMcpTester', () => {
 		await expect.element(page.getByRole('button', { name: 'Register' })).toBeVisible();
 	});
 
+	it('does not offer Community registration in an air-gapped installation', async () => {
+		await renderVMcpTester(
+			{
+				models: [],
+				defaultModelAliases: [],
+				license: { ...getLicenseResponse, airgap: true },
+				version: { hasModelProvider: false, hasValidLicense: false }
+			},
+			{ tab: 'chat' }
+		);
+
+		await expect.element(page.getByText('Chat unavailable', { exact: true })).toBeVisible();
+		await expect
+			.element(page.getByRole('heading', { name: 'Unlock MCP Inspector Chat', exact: true }))
+			.not.toBeInTheDocument();
+		await expect.element(page.getByRole('button', { name: 'Register' })).not.toBeInTheDocument();
+	});
+
 	it('keeps the default model alias message when a model provider is configured', async () => {
 		await renderVMcpTester(
 			{
@@ -262,8 +279,7 @@ describe('VMcpTester', () => {
 				license: {
 					...getLicenseResponse,
 					licenseKey: 'community-license-key',
-					enterprise: true,
-					entitlements: [COMMUNITY_ENTITLEMENT]
+					entitlements: { ...getLicenseResponse.entitlements, community: true }
 				},
 				version: { hasModelProvider: true, hasValidLicense: true }
 			},

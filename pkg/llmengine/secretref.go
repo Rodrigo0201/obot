@@ -2,11 +2,6 @@ package llmengine
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
-	"net/http"
-	"net/url"
-	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -48,49 +43,4 @@ func IsMaskedSecret(raw []byte) bool {
 		return false
 	}
 	return v.IsMaskedPlaceholder()
-}
-
-// AnthropicIsDirect reports whether the engine's Anthropic provider sends requests straight to
-// Anthropic over verified TLS: no other base URL, and no setting that would let another
-// server present a certificate for Anthropic's host, whether in the provider's network or
-// proxy settings or in the gateway's global proxy. A caller's Claude subscription token is
-// only forwarded when it does, so an administrator can't redirect users' tokens to a server
-// of their own. A proxy without such settings, such as the environment's egress proxy, only
-// relays the TLS connection to Anthropic, so it doesn't stop the token being forwarded.
-func (e *Engine) AnthropicIsDirect(ctx context.Context) bool {
-	var provider struct {
-		NetworkConfig struct {
-			BaseURL            string          `json:"base_url"`
-			InsecureSkipVerify bool            `json:"insecure_skip_verify"`
-			CACertPEM          json.RawMessage `json:"ca_cert_pem"`
-		} `json:"network_config"`
-		ProxyConfig struct {
-			SkipTLSVerify bool            `json:"skip_tls_verify"`
-			CACertPEM     json.RawMessage `json:"ca_cert_pem"`
-		} `json:"proxy_config"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/providers/anthropic", nil, &provider); err != nil {
-		return false
-	}
-	nc, pc := provider.NetworkConfig, provider.ProxyConfig
-	if nc.InsecureSkipVerify || HasSecretValue(nc.CACertPEM) {
-		return false
-	}
-	if pc.SkipTLSVerify || HasSecretValue(pc.CACertPEM) {
-		return false
-	}
-	// The engine applies its global proxy's skip_tls_verify to the TLS settings of the
-	// clients it builds, so it is treated as turning certificate checks off whether or not
-	// the proxy itself is on.
-	var globalProxy struct {
-		SkipTLSVerify bool `json:"skip_tls_verify"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/proxy-config", nil, &globalProxy); err != nil || globalProxy.SkipTLSVerify {
-		return false
-	}
-	if nc.BaseURL == "" {
-		return true
-	}
-	u, err := url.Parse(nc.BaseURL)
-	return err == nil && u.Scheme == "https" && u.User == nil && strings.EqualFold(u.Hostname(), "api.anthropic.com") && (u.Port() == "" || u.Port() == "443")
 }

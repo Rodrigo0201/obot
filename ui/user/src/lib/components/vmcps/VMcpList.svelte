@@ -22,10 +22,9 @@
 		parseSelectedFilterIds,
 		vmcpMatchesStatusFilter
 	} from '$lib/services/vmcps/utils';
-	import { errors, profile, responsive, version, vmcpInstances } from '$lib/stores';
-	import { success } from '$lib/stores/success';
+	import { notifications, profile, responsive, version, vmcpInstances } from '$lib/stores';
 	import { clearUrlParams, goto, setSortUrlParams, setUrlParamAndUpdateUrl } from '$lib/url';
-	import { getUserDisplayName } from '$lib/utils';
+	import { connectionsBlocked, getUserDisplayName } from '$lib/utils';
 	import IconButton from '../primitives/IconButton.svelte';
 	import McpServerIcon from './McpServerIcon.svelte';
 	import VMcpActions from './VMcpActions.svelte';
@@ -78,14 +77,13 @@
 	let pendingBulkDelete = $state<VMCP[]>();
 	let bulkDeleting = $state(false);
 
-	let isSelectMode = $state(false);
+	let selectMode = $state(false);
 	let selected = $state<Record<string, Item>>({});
 	let selectedCount = $derived(Object.keys(selected).length);
 	let selectableCount = $derived(items.filter(canSelectRow).length);
+	let isSelectMode = $derived(selectMode && selectableCount > 0);
 
-	let hasLicenseEntitlementViolations = $derived(
-		(version.current.licenseEntitlementViolations || []).length > 0
-	);
+	let connectBlocked = $derived(connectionsBlocked(version.current));
 
 	let openedConnectID: string | undefined;
 
@@ -178,11 +176,11 @@
 	}
 
 	function connectDisabled(canConnect: boolean) {
-		return hasLicenseEntitlementViolations || !canConnect;
+		return connectBlocked || !canConnect;
 	}
 
 	function connectDisabledMessage(ctx: ReturnType<typeof vmcpItemContext>) {
-		if (hasLicenseEntitlementViolations) return MCP_CONNECTION_INVALID_LICENSE_MESSAGE;
+		if (connectBlocked) return MCP_CONNECTION_INVALID_LICENSE_MESSAGE;
 		if (!ctx.canConnect)
 			return ctx.isShared
 				? m.vmcps_requires_access_to_connect()
@@ -223,7 +221,11 @@
 	}
 
 	export function toggleSelectMode() {
-		isSelectMode = !isSelectMode;
+		selectMode = !isSelectMode;
+	}
+
+	export function hasSelectableItems() {
+		return selectableCount > 0;
 	}
 
 	export function isInSelectMode() {
@@ -250,7 +252,7 @@
 
 	function exitSelecting() {
 		selected = {};
-		isSelectMode = false;
+		selectMode = false;
 	}
 
 	export function resetSelection() {
@@ -268,18 +270,19 @@
 				onDeleted?.(vmcp);
 				delete selected[vmcp.id];
 			}
-			success.add(
+			notifications.add(
 				deleted.length === 1
 					? m.vmcps_named_deleted({ name: deleted[0].displayName || 'vMCP' })
-					: m.vmcps_count_vmcps_deleted({ count: deleted.length })
+					: m.vmcps_count_vmcps_deleted({ count: deleted.length }),
+				'success'
 			);
 		} catch {
-			errors.append(m.vmcps_failed_to_delete_vmcps());
+			notifications.add(m.vmcps_failed_to_delete_vmcps());
 		} finally {
 			tableRef?.clearSelectAll();
 			bulkDeleting = false;
 			pendingBulkDelete = undefined;
-			isSelectMode = false;
+			selectMode = false;
 		}
 	}
 
@@ -447,6 +450,23 @@
 	{/snippet}
 </Confirm>
 
+{#snippet selectionActions(currentSelected: Record<string, Item>)}
+	{@const deletable = Object.values(currentSelected).filter(canSelectRow)}
+	<div class="flex grow items-center justify-end gap-2 px-4 py-2">
+		<button
+			class="btn btn-secondary flex items-center gap-1 text-sm font-normal"
+			onclick={() => (pendingBulkDelete = deletable.map((row) => row.vmcp))}
+			disabled={deletable.length === 0}
+		>
+			<Trash2 class="size-4" />
+			{m.core_delete()}
+			{#if deletable.length > 0}
+				<span class="pill-primary">{deletable.length}</span>
+			{/if}
+		</button>
+	</div>
+{/snippet}
+
 {#snippet table()}
 	<div class="dark:bg-base-300 bg-base-100 rounded-md shadow-sm">
 		<Table
@@ -466,6 +486,7 @@
 			}}
 			noDataMessage={m.vmcps_no_vmcps_available_period()}
 			noAutoHideFields={['displayName']}
+			tableSelectActions={selectableCount > 0 ? selectionActions : undefined}
 			validateSelect={profile.current.isAdmin?.() ? undefined : canSelectRow}
 			disabledSelectMessage={m.vmcps_only_delete_own()}
 			remeasureKey={JSON.stringify(overflowHiddenById)}
@@ -684,23 +705,6 @@
 					{:else}
 						<div class="size-10"></div>
 					{/if}
-				</div>
-			{/snippet}
-
-			{#snippet tableSelectActions(currentSelected)}
-				{@const deletable = Object.values(currentSelected).filter(canSelectRow)}
-				<div class="flex grow items-center justify-end gap-2 px-4 py-2">
-					<button
-						class="btn btn-secondary flex items-center gap-1 text-sm font-normal"
-						onclick={() => (pendingBulkDelete = deletable.map((row) => row.vmcp))}
-						disabled={deletable.length === 0}
-					>
-						<Trash2 class="size-4" />
-						{m.core_delete()}
-						{#if deletable.length > 0}
-							<span class="pill-primary">{deletable.length}</span>
-						{/if}
-					</button>
 				</div>
 			{/snippet}
 		</Table>

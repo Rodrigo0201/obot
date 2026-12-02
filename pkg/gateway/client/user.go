@@ -251,8 +251,9 @@ func (c *Client) UsersIncludeDeleted(ctx context.Context, query types.UserQuery)
 }
 
 // DeleteUser deletes a user as an administrator does: the user is soft-deleted and renamed, their group memberships
-// are removed, and an outbox event removes what they own once the deletion commits. A user that SCIM has provisioned
-// can be deleted only once the identity provider has deprovisioned them.
+// are removed, and an outbox event removes what they own once the deletion commits. Usage is then counted again
+// (requestUsageRecount), so a restriction for being over the user limit can lift. A user that SCIM has provisioned can
+// be deleted only once the identity provider has deprovisioned them.
 func (c *Client) DeleteUser(ctx context.Context, userID string) error {
 	if err := c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := refuseClaudeTagUserMutation(tx, userID); err != nil {
@@ -279,6 +280,7 @@ func (c *Client) DeleteUser(ctx context.Context, userID string) error {
 	}
 
 	c.kickUserLifecycleDelivery()
+	c.requestUsageRecount(ctx)
 	return nil
 }
 
@@ -369,6 +371,10 @@ func (c *Client) deleteUserTx(ctx context.Context, tx *gorm.DB, existingUser *ty
 }
 
 func (c *Client) UpdateUser(ctx context.Context, actingUserCanChangeRole bool, updatedUser *types.User, userID string) (*types.User, error) {
+	return c.updateUser(ctx, actingUserCanChangeRole, updatedUser, userID, false)
+}
+
+func (c *Client) updateUser(ctx context.Context, actingUserCanChangeRole bool, updatedUser *types.User, userID string, applyingDefaultRole bool) (*types.User, error) {
 	existingUser := new(types.User)
 	return existingUser, c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := refuseClaudeTagUserMutation(tx, userID); err != nil {
@@ -385,21 +391,8 @@ func (c *Client) UpdateUser(ctx context.Context, actingUserCanChangeRole bool, u
 			return fmt.Errorf("failed to decrypt user: %w", err)
 		}
 
-		// If the username is being changed, then ensure that a user with that name doesn't already exist.
-		if len(updatedUser.Username) != 0 && updatedUser.Username != existingUser.Username {
-			if err := refuseSCIMProvisionedUserTx(tx, existingUser.ID, "this user's profile is managed by the identity provider through SCIM"); err != nil {
-				return err
-			}
-
-			if err := tx.Model(updatedUser).Where("username = ? AND deleted_at IS NULL", updatedUser.Username).First(new(types.User)).Error; err == nil {
-				return &AlreadyExistsError{name: fmt.Sprintf("user with username %q", updatedUser.Username)}
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-
-			existingUser.Username = updatedUser.Username
-		}
-
+		// updatedUser.Username is deliberately ignored: usernames come only from the auth provider or SCIM, so neither
+		// a user (PATCH /api/me) nor an admin (PATCH /api/users/{user_id}) can change one through this update.
 		if updatedUser.Timezone != "" {
 			existingUser.Timezone = updatedUser.Timezone
 		}
@@ -407,6 +400,28 @@ func (c *Client) UpdateUser(ctx context.Context, actingUserCanChangeRole bool, u
 		// Only admins can change user roles.
 		if actingUserCanChangeRole {
 			if updatedUser.Role > 0 {
+				role := updatedUser.Role.WithoutRedundantReadonlyAdmin()
+				if role != existingUser.Role && !role.IsValidUserRole() {
+					return types2.NewErrBadRequest("role must be one base role with compatible add-ons")
+				}
+				if role.HasRole(types2.RoleAdminReadonly) {
+					// The proposed direct role already passed validation. A group grant can
+					// still make Read-Only Admin redundant after a direct demotion.
+					elevated := elevatedGroupMembers(tx).Where("group_memberships.user_id = ?", existingUser.ID)
+					var count int64
+					if err := elevated.Count(&count).Error; err != nil {
+						return err
+					}
+					if count > 0 {
+						if !applyingDefaultRole {
+							return types2.NewErrBadRequest("Admin and Owner already inherit Read-Only Admin access")
+						}
+						// First sign-in can already have elevated group memberships. Apply the default
+						// base role while letting those memberships supply admin read access.
+						role &^= types2.RoleAdminReadonly
+					}
+				}
+
 				// Check if we're removing the Owner role
 				removingOwner := existingUser.Role.HasRole(types2.RoleOwner) && !updatedUser.Role.HasRole(types2.RoleOwner)
 				// Check if we're removing the Admin role
@@ -446,7 +461,7 @@ func (c *Client) UpdateUser(ctx context.Context, actingUserCanChangeRole bool, u
 					}
 				}
 
-				existingUser.Role = updatedUser.Role
+				existingUser.Role = role
 			}
 		}
 
@@ -538,7 +553,7 @@ func (c *Client) UpdateProfileIfNeeded(ctx context.Context, user *types.User, au
 				}
 			}
 		}
-	case "entra-auth-provider", "auth0-auth-provider", "keycloak-auth-provider":
+	case "entra-auth-provider", "auth0-auth-provider", "keycloak-auth-provider", "pingfederate-auth-provider":
 		if displayName, ok := profile["name"].(string); ok && displayName != "" {
 			user.DisplayName = displayName
 		}

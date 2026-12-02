@@ -1198,6 +1198,8 @@ func testMarkingWaitsOnlyForUnexpiredReferenceWrites(t *testing.T, c *Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	expiresAt := now.Add(300 * time.Millisecond)
+
 	// A write that crashed long ago does not count, and one that crashed recently counts until it expires.
 	if err := c.db.WithContext(t.Context()).Create(&[]types.SCIMReferenceWrite{
 		{
@@ -1206,7 +1208,7 @@ func testMarkingWaitsOnlyForUnexpiredReferenceWrites(t *testing.T, c *Client) {
 		},
 		{
 			ID:        "crashed-recently",
-			ExpiresAt: now.Add(300 * time.Millisecond),
+			ExpiresAt: expiresAt,
 		},
 	}).Error; err != nil {
 		t.Fatal(err)
@@ -1217,9 +1219,19 @@ func testMarkingWaitsOnlyForUnexpiredReferenceWrites(t *testing.T, c *Client) {
 	if err != nil {
 		t.Fatalf("failed to mark groups: %v", err)
 	}
-	if waited := time.Since(start); waited < 250*time.Millisecond || waited > 5*time.Second {
+	if waited := time.Since(start); waited > 5*time.Second {
 		t.Fatalf("marking waited %v for a write that expires in 300ms", waited)
 	}
+
+	// Fixture insertion can consume part of the lifetime; check expiry against the shared database clock.
+	finished, err := c.scimReferenceClock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Before(expiresAt) {
+		t.Fatalf("marking returned at %v before the reference write expired at %v", finished, expiresAt)
+	}
+
 	if !slices.Equal(run.GroupIDs, []string{"okta/00g-stale"}) {
 		t.Fatalf("marked groups = %v", run.GroupIDs)
 	}
@@ -1637,7 +1649,7 @@ func TestMarkExpiryWaitsForTheSCIMWriteLockOnPostgres(t *testing.T) {
 	}
 }
 
-func TestNewStartsTheExpiryOfDeletionMarks(t *testing.T) {
+func TestStartCleanupsStartsTheExpiryOfDeletionMarks(t *testing.T) {
 	c := newLifecycleTestClient(t)
 	conn, _ := createTestSCIMConnection(t, c, false)
 	createTestGroup(t, c, "okta/00g-stuck", "Stuck")
@@ -1651,14 +1663,14 @@ func TestNewStartsTheExpiryOfDeletionMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The client of the restarted replica expires the mark once it starts.
+	// The leader expires the mark once it starts its cleanups.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	New(ctx, c.db, c.storageClient, nil, nil, time.Hour, 10, 0, 0, 0, false)
+	c.StartCleanups(ctx, noEntitlements, 0)
 	deadline := time.Now().Add(5 * time.Second)
 	for len(pendingDeletions(t, c)) != 0 {
 		if time.Now().After(deadline) {
-			t.Fatal("the mark of a deletion that never finished did not expire once the client started")
+			t.Fatal("the mark of a deletion that never finished did not expire once the cleanups started")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

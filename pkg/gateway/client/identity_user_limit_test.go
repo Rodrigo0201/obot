@@ -14,6 +14,9 @@ import (
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	storagescheme "github.com/obot-platform/obot/pkg/storage/scheme"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -232,6 +235,23 @@ func TestEnsureIdentityWithRoleDoesNotCountBootstrapUser(t *testing.T) {
 	requireIdentityUserLimitForbiddenError(t, err)
 }
 
+// The bootstrap user is left out of the user count by its identity, not its username, so a real user who renamed
+// themself to "bootstrap" still counts toward the limit.
+func TestUserRenamedToBootstrapCountsTowardLimit(t *testing.T) {
+	c := newIdentityUserLimitTestClient(t)
+	user, err := ensureUserLimitTestIdentity(t.Context(), c, "alice", "alice@example.com", UserLimit{Unlimited: true})
+	if err != nil {
+		t.Fatalf("creating user: %v", err)
+	}
+	if _, err := c.UpdateUser(t.Context(), false, &gatewaytypes.User{Username: system.BootstrapName}, strconv.FormatUint(uint64(user.ID), 10)); err != nil {
+		t.Fatalf("renaming user: %v", err)
+	}
+
+	if got := countIdentityUserLimitTestUsers(t, c, true); got != 1 {
+		t.Fatalf("users counted toward limit = %d, want 1", got)
+	}
+}
+
 func TestCreateLocalAuthUserDoesNotConsumeUserLimit(t *testing.T) {
 	const maximum = 1
 	c := newIdentityUserLimitTestClient(t)
@@ -362,4 +382,77 @@ func TestEnsureIdentityWithRoleEnforcesUserLimitConcurrently(t *testing.T) {
 	if got := countIdentityUserLimitTestIdentities(t, c); got != maximum {
 		t.Fatalf("identities = %d, want %d", got, maximum)
 	}
+}
+
+func TestFirstSignInDefaultRole(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		saved     apitypes.Role
+		groupRole apitypes.Role
+		want      apitypes.Role
+	}{
+		{
+			name:  "Admin with Auditor",
+			saved: apitypes.RoleAdmin | apitypes.RoleAuditor,
+			want:  apitypes.RoleAdmin | apitypes.RoleAuditor,
+		},
+		{
+			name:  "multiple bases",
+			saved: apitypes.RoleAdmin | apitypes.RoleBasic,
+			want:  apitypes.RoleBasic,
+		},
+		{
+			name:  "redundant read-only admin",
+			saved: apitypes.RoleAdmin | apitypes.RoleAdminReadonly,
+			want:  apitypes.RoleBasic,
+		},
+		{
+			name:      "read-only default for a user with an admin group",
+			saved:     apitypes.RoleBasic | apitypes.RoleAdminReadonly,
+			groupRole: apitypes.RoleAdmin,
+			want:      apitypes.RoleBasic,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newIdentityUserLimitTestClient(t)
+			ctx := t.Context()
+			key := kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: system.DefaultRoleSettingName}
+			var setting v1.UserDefaultRoleSetting
+			require.NoError(t, c.storageClient.Get(ctx, key, &setting))
+			setting.Spec.Role = tc.saved
+			require.NoError(t, c.storageClient.Update(ctx, &setting))
+
+			id := &gatewaytypes.Identity{ProviderUsername: "example", ProviderUserID: "example"}
+			limit := UserLimit{Unlimited: true}
+			if tc.groupRole != apitypes.RoleUnknown {
+				// Simulate a group membership available before the first role is assigned.
+				require.NoError(t, c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+					ensured, err := c.ensureIdentity(ctx, tx, id, "", apitypes.RoleUnknown, limit)
+					if err != nil {
+						return err
+					}
+					group := gatewaytypes.Group{ID: "test:admins", Name: "Administrators"}
+					if err := tx.Create(&group).Error; err != nil {
+						return err
+					}
+					if err := tx.Create(&gatewaytypes.GroupRoleAssignment{GroupName: group.ID, Role: tc.groupRole}).Error; err != nil {
+						return err
+					}
+					return tx.Create(&gatewaytypes.GroupMemberships{GroupID: group.ID, UserID: ensured.user.ID}).Error
+				}))
+			}
+			u, err := c.EnsureIdentity(ctx, id, "", limit)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, u.Role)
+		})
+	}
+}
+
+func TestEnsureIdentityRejectsInvalidExplicitRole(t *testing.T) {
+	c := newIdentityUserLimitTestClient(t)
+	id := &gatewaytypes.Identity{ProviderUsername: "example", ProviderUserID: "example"}
+	_, err := c.EnsureIdentityWithRole(t.Context(), id, "", apitypes.RoleAuditor, UserLimit{Unlimited: true})
+	require.ErrorContains(t, err, "invalid explicit user role")
+	require.Zero(t, countIdentityUserLimitTestUsers(t, c, false))
+	require.Zero(t, countIdentityUserLimitTestIdentities(t, c))
 }

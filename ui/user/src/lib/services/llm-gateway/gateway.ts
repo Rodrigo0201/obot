@@ -23,15 +23,16 @@ export async function getStatus(opts?: Opts): Promise<GatewayStatus> {
 	return (await doGet('/llm-gateway/status', opts)) as GatewayStatus;
 }
 
-// Settings Obot enforces itself, rather than the engine's configuration.
-export type LLMGatewaySettings = { subscriptionPassthrough: boolean };
+// Read-only subscription availability for connection setup.
+export type SubscriptionPassthroughSettings = {
+	subscriptionPassthrough: boolean;
+	chatgptSubscriptionPassthrough?: boolean;
+};
 
-export async function getSettings(opts?: Opts): Promise<LLMGatewaySettings> {
-	return (await doGet('/llm-gateway/settings', opts)) as LLMGatewaySettings;
-}
-
-export async function updateSettings(settings: LLMGatewaySettings): Promise<LLMGatewaySettings> {
-	return (await doPut('/llm-gateway/settings', settings)) as LLMGatewaySettings;
+export async function getSubscriptionPassthroughSettings(
+	opts?: Opts
+): Promise<SubscriptionPassthroughSettings> {
+	return (await doGet('/llm-gateway/settings', opts)) as SubscriptionPassthroughSettings;
 }
 
 export async function syncModels(opts?: Opts): Promise<void> {
@@ -170,6 +171,7 @@ export interface CustomProviderConfig {
 }
 
 export interface Provider {
+	subscription_passthrough?: boolean;
 	name: string;
 	network_config: NetworkConfig;
 	concurrency_and_buffer_size: ConcurrencyAndBufferSize;
@@ -188,6 +190,9 @@ export interface SecretValue {
 }
 
 export interface ProviderKey {
+	azure_subscription_id?: string;
+	azure_resource_group?: string;
+	azure_account_name?: string;
 	id?: string;
 	name: string;
 	value: SecretValue | string;
@@ -199,7 +204,7 @@ export interface ProviderKey {
 	description?: string;
 	azure_key_config?: Record<string, unknown>;
 	vertex_key_config?: Record<string, unknown>;
-	bedrock_key_config?: Record<string, unknown>;
+	bedrock_mantle_key_config?: Record<string, unknown>;
 	vllm_key_config?: Record<string, unknown>;
 	ollama_key_config?: Record<string, unknown>;
 	sgl_key_config?: Record<string, unknown>;
@@ -282,8 +287,17 @@ export async function deleteProviderKey(provider: string, id: string, opts?: Opt
 	);
 }
 
-export async function refreshProviderModels(provider: string, opts?: Opts): Promise<void> {
-	await doPost(`${B}/providers/${encodeURIComponent(provider)}/refresh-models`, {}, opts);
+export async function refreshProviderModels(
+	provider: string,
+	opts?: Opts
+): Promise<{ status: 'pending' | 'refreshed' }> {
+	return (await doPost(
+		`${B}/providers/${encodeURIComponent(provider)}/refresh-models`,
+		{},
+		opts
+	)) as {
+		status: 'pending' | 'refreshed';
+	};
 }
 
 export interface GatewayModel {
@@ -343,6 +357,13 @@ export async function listRoutingRules(opts?: Opts): Promise<RoutingRule[]> {
 	return resp.rules ?? [];
 }
 
+export async function getRoutingRule(id: string, opts?: Opts): Promise<RoutingRule> {
+	const resp = (await doGet(`${B}/governance/routing-rules/${encodeURIComponent(id)}`, opts)) as {
+		rule: RoutingRule;
+	};
+	return resp.rule;
+}
+
 export async function createRoutingRule(rule: RoutingRule, opts?: Opts): Promise<RoutingRule> {
 	const resp = (await doPost(`${B}/governance/routing-rules`, rule, opts)) as {
 		rule: RoutingRule;
@@ -378,7 +399,6 @@ export function parseFallback(f: RoutingFallback | string): RoutingFallback {
 export interface ClientConfig {
 	drop_excess_requests: boolean;
 	max_request_body_size_mb: number;
-	prometheus_labels: string[] | null;
 	[key: string]: unknown;
 }
 

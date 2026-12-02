@@ -9,17 +9,19 @@
 		type ClaudeEnvironment,
 		type EnvironmentProfile
 	} from '$lib/services';
-	import { success } from '$lib/stores/success';
+	import { notifications } from '$lib/stores';
 	import { convertSubjectsToTableData, resolveSubjects } from '$lib/subjectResolver';
 	import { Plus, Trash2, UsersRound } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 
 	let {
+		readonly = false,
 		environment,
 		onUpdated,
 		onCreate,
 		onEdit
 	}: {
+		readonly?: boolean;
 		environment: ClaudeEnvironment;
 		onUpdated: (profiles: EnvironmentProfile[]) => void;
 		onCreate: () => void;
@@ -115,10 +117,10 @@
 	}
 
 	async function deleteProfile(name: string) {
-		if (saving) return;
+		if (readonly || saving) return;
 		const next = profiles.filter((profile) => profile.name !== name);
 		if (!(await persist(next))) return;
-		success.add(m.hosted_agents_profile_deleted({ name }));
+		notifications.add(m.hosted_agents_profile_deleted({ name }), 'success');
 		confirmDelete = undefined;
 	}
 </script>
@@ -155,7 +157,7 @@
 							<IconButton
 								variant="danger"
 								class="pointer-events-auto"
-								disabled={saving}
+								disabled={saving || readonly}
 								tooltip={{ text: m.hosted_agents_profile_remove(), placement: 'bottom' }}
 								onclick={() => (confirmDelete = profile.name)}
 							>
@@ -175,7 +177,12 @@
 			</div>
 			<h2 class="font-semibold">{m.hosted_agents_profile_empty()}</h2>
 			<p class="text-muted-content mt-1 max-w-sm text-xs">{m.hosted_agents_profiles_help()}</p>
-			<button class="btn btn-primary btn-sm mt-5" type="button" onclick={onCreate}>
+			<button
+				class="btn btn-primary btn-sm mt-5"
+				type="button"
+				disabled={readonly}
+				onclick={onCreate}
+			>
 				<Plus class="size-4" />
 				{m.hosted_agents_profile_create()}
 			</button>

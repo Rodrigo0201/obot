@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/obot-platform/obot/pkg/modeldata"
 	"github.com/obot-platform/obot/pkg/modeldata/modeldatatest"
+	"github.com/stretchr/testify/require"
 )
 
 // TestEngineBootsWithoutNetwork starts the gateway with no way to reach the internet. It must
@@ -35,12 +36,12 @@ func TestEngineBootsWithoutNetwork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	e := New()
-	if err := e.Start(ctx, Options{DataDir: dataDir}); err != nil {
+	if err := e.Start(ctx, testOptions(t, Options{DataDir: dataDir})); err != nil {
 		t.Fatal(err)
 	}
-	defer e.Shutdown()
+	defer func() { require.NoError(t, e.Shutdown(context.Background())) }()
 
-	catalog := e.inst.Load().server.Config.ModelCatalog
+	catalog := e.prices
 	usage := &schemas.BifrostLLMUsage{PromptTokens: 1_000_000, CompletionTokens: 1_000_000, TotalTokens: 2_000_000}
 	if cost := catalog.CalculateCostForUsage(usage, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, nil); cost <= 0 {
 		t.Errorf("gpt-4o costs %v for a million tokens each way, want a price from the model data", cost)
@@ -65,11 +66,11 @@ func TestEnginePicksUpChangedModelData(t *testing.T) {
 		}
 	}
 	e := New()
-	if err := e.Start(ctx, Options{DataDir: dataDir}); err != nil {
+	if err := e.Start(ctx, testOptions(t, Options{DataDir: dataDir})); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(e.Shutdown)
-	catalog := e.inst.Load().server.Config.ModelCatalog
+	t.Cleanup(func() { require.NoError(t, e.Shutdown(context.Background())) })
+	catalog := e.prices
 	gpt4o := func() float64 {
 		t.Helper()
 		usage := &schemas.BifrostLLMUsage{PromptTokens: 1_000_000, TotalTokens: 1_000_000}
@@ -146,18 +147,18 @@ func TestEngineForwardsRequestParameters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	e := New()
-	if err := e.Start(ctx, Options{DataDir: dataDir}); err != nil {
+	if err := e.Start(ctx, testOptions(t, Options{DataDir: dataDir})); err != nil {
 		t.Fatal(err)
 	}
-	defer e.Shutdown()
+	defer func() { require.NoError(t, e.Shutdown(context.Background())) }()
 	for _, provider := range []string{"openai", "anthropic"} {
-		if err := e.Do(ctx, http.MethodPost, "/api/providers", map[string]any{
+		if err := testMutation(ctx, e, nil)(e.CreateProvider(ctx, testJSON(t, map[string]any{
 			"provider":       provider,
 			"network_config": map[string]any{"base_url": up.URL, "allow_private_network": true, "default_request_timeout_in_seconds": 30},
-		}, nil); err != nil {
+		}))); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Do(ctx, http.MethodPost, "/api/providers/"+provider+"/keys", map[string]any{"name": provider + "-key", "value": "sk-test", "models": []string{"*"}, "weight": 1}, nil); err != nil {
+		if err := testMutation(ctx, e, nil)(e.CreateKey(ctx, ""+provider+"", testJSON(t, map[string]any{"name": provider + "-key", "value": "sk-test", "models": []string{"*"}, "weight": 1}))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,4 +218,56 @@ func TestEngineForwardsRequestParameters(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEngineForwardsHaiku55AdaptiveThinking(t *testing.T) {
+	requests := make(chan map[string]json.RawMessage, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	modeldatatest.Write(t, dataDir)
+	ctx := t.Context()
+	e := New()
+	require.NoError(t, e.Start(ctx, testOptions(t, Options{DataDir: dataDir})))
+	t.Cleanup(func() { require.NoError(t, e.Shutdown(context.Background())) })
+	mutate := testMutation(ctx, e, nil)
+	require.NoError(t, mutate(e.CreateProvider(ctx, testJSON(t, map[string]any{
+		"provider":       "anthropic",
+		"network_config": map[string]any{"base_url": upstream.URL, "allow_private_network": true},
+	}))))
+	require.NoError(t, mutate(e.CreateKey(ctx, "anthropic", testJSON(t, map[string]any{
+		"name": "anthropic-key", "value": "sk-test", "models": []string{"*"}, "weight": 1,
+	}))))
+
+	send := func() map[string]json.RawMessage {
+		t.Helper()
+		code, resp := do(t, e, http.MethodPost, "/anthropic/v1/messages",
+			`{"model":"anthropic/claude-haiku-5-5","max_tokens":2048,"temperature":0.5,"output_config":{"effort":"xhigh"},"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`)
+		require.Equal(t, http.StatusOK, code, resp)
+		select {
+		case body := <-requests:
+			return body
+		default:
+			t.Fatal("provider received no request")
+			return nil
+		}
+	}
+
+	sent := send()
+	var thinking map[string]any
+	require.NoError(t, json.Unmarshal(sent["thinking"], &thinking))
+	require.Equal(t, "adaptive", thinking["type"])
+	require.NotContains(t, thinking, "budget_tokens")
+	require.NotContains(t, sent, "temperature")
+	require.JSONEq(t, `{"effort":"xhigh"}`, string(sent["output_config"]))
 }

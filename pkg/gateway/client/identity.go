@@ -108,8 +108,11 @@ func (c *Client) FindIdentitiesForUserAndProvider(ctx context.Context, userID ui
 // server logs.
 func (c *Client) HasSignedInOwner(ctx context.Context, authProviderName string) (bool, error) {
 	var owners []types.User
+	// The bootstrap user is excluded by the identity condition below, not by username: its only identity has no auth
+	// provider, so it never matches authProviderName. A username check would also exclude a real Owner who renamed
+	// themself to "bootstrap", turning bootstrap sign-in back on.
 	if err := c.db.WithContext(ctx).
-		Where("deleted_at IS NULL AND (role & ?) != 0 AND hashed_username != ?", types2.RoleOwner, hash.String(system.BootstrapName)).
+		Where("deleted_at IS NULL AND (role & ?) != 0", types2.RoleOwner).
 		Where("EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.auth_provider_name = ? AND identities.first_sign_in_at IS NOT NULL)", authProviderName).
 		Find(&owners).Error; err != nil {
 		return false, err
@@ -136,6 +139,10 @@ func (c *Client) EnsureIdentity(ctx context.Context, id *types.Identity, timezon
 // EnsureIdentityWithRole ensures the given identity exists in the database with the at least the given role, and returns the user associated with it.
 // If the user already exists with a superset of the given role, it will not be updated.
 func (c *Client) EnsureIdentityWithRole(ctx context.Context, id *types.Identity, timezone string, role types2.Role, userLimit UserLimit) (*types.User, error) {
+	// RoleUnknown defers assignment until after sign-in creates the account.
+	if role != types2.RoleUnknown && !role.IsValidUserRole() {
+		return nil, fmt.Errorf("invalid explicit user role %d", role)
+	}
 	var ensured ensuredIdentity
 
 	// A first sign-in may claim an identity that SCIM created by the group lookup ID, which the auth provider is asked
@@ -186,7 +193,9 @@ func (c *Client) EnsureIdentityWithRole(ctx context.Context, id *types.Identity,
 			return nil, err
 		}
 
-		if user, err = c.UpdateUser(ctx, true, user, fmt.Sprintf("%d", user.ID)); err != nil {
+		user.Role = provisionedDefaultRole(user.Role, "first sign-in")
+
+		if user, err = c.updateUser(ctx, true, user, fmt.Sprintf("%d", user.ID), true); err != nil {
 			return nil, err
 		}
 	}
@@ -561,9 +570,18 @@ func (c *Client) ensureIdentityUser(ctx context.Context, tx *gorm.DB, mode *scim
 			// We're using an existing user. See if there are any fields that need to be updated.
 			var userChanged bool
 			if !user.Role.HasRole(role) {
-				user.Role = user.Role.SwitchBaseRole(role)
-				userChanged = true
-				roleRaised = true
+				// An explicit role raise must preserve role changes made since the unlocked sign-in read.
+				var current types.User
+				if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+					Select("role").Where("id = ?", user.ID).Take(&current).Error; err != nil {
+					return nil, false, false, fmt.Errorf("failed to lock role for user %d: %w", user.ID, err)
+				}
+				user.Role = current.Role
+				if !user.Role.HasRole(role) {
+					user.Role = user.Role.SwitchBaseRole(role)
+					userChanged = true
+					roleRaised = true
+				}
 			}
 
 			if user.Timezone == "" && timezone != "" {
@@ -606,19 +624,26 @@ func (c *Client) ensureIdentityUser(ctx context.Context, tx *gorm.DB, mode *scim
 				if err := c.encryptUser(ctx, &u); err != nil {
 					return nil, false, false, fmt.Errorf("failed to encrypt user: %w", err)
 				}
-				// The user was read without a lock, so its lifecycle state may be stale. Only lifecycle
-				// operations write that state.
-				if err = tx.Omit(types.UserLifecycleColumns...).Updates(u).Error; err != nil {
+				// Preserve concurrent lifecycle changes, and preserve role changes unless this sign-in
+				// explicitly raised the role from the locked row.
+				omit := types.UserLifecycleColumns
+				if !roleRaised {
+					omit = append(slices.Clone(omit), "role")
+				}
+				if err = tx.Omit(omit...).Updates(u).Error; err != nil {
 					return nil, false, false, err
 				}
 			} else if userChanged {
 				// Only the columns that sign-in owns are written, so that a stale copy of the user, read without a
 				// lock, cannot overwrite a profile that SCIM wrote in the meantime.
-				if err = tx.Model(new(types.User)).Where("id = ?", user.ID).UpdateColumns(map[string]any{
-					"role":            user.Role,
+				columns := map[string]any{
 					"timezone":        user.Timezone,
 					"last_active_day": user.LastActiveDay,
-				}).Error; err != nil {
+				}
+				if roleRaised {
+					columns["role"] = user.Role
+				}
+				if err = tx.Model(new(types.User)).Where("id = ?", user.ID).UpdateColumns(columns).Error; err != nil {
 					return nil, false, false, err
 				}
 			}
@@ -734,7 +759,10 @@ func countUsersTowardLimit(tx *gorm.DB) (int64, error) {
 	var userCount int64
 	err := tx.Model(new(types.User)).
 		Where("deleted_at IS NULL").
-		Where("hashed_username != ?", hash.String(system.BootstrapName)).
+		// The bootstrap user doesn't count. It is identified by its identity, which has the bootstrap provider user ID
+		// and no auth provider (identities from real sign-ins always have one), because any user can rename themself
+		// to "bootstrap".
+		Where("NOT EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.auth_provider_name = '' AND identities.auth_provider_namespace = '' AND identities.hashed_provider_user_id = ?)", hash.String(system.BootstrapName)).
 		Where("CAST(users.id AS TEXT) NOT IN (?)", tx.Model(&types.ClaudeEnvironment{}).
 			Select("claude_tag_user_id").Where("claude_tag_user_id <> ''")).
 		Count(&userCount).Error
@@ -1088,24 +1116,32 @@ func (c *Client) RemoveIdentity(ctx context.Context, id *types.Identity) error {
 	})
 }
 
-// RemoveIdentityAndUser deletes an identity and the associated user from the database.
-// The identity and user are deleted using UserID if set, otherwise ProviderUsername.
+// RemoveIdentityAndUser deletes a user and all of their identities from the database. The user is id.UserID if set;
+// otherwise it is the owner of the identity with id's auth provider name, namespace and hashed provider user ID.
 // The method is idempotent and ignores not-found errors, returning only unexpected errors.
+// When it deletes a user, usage is counted again once the deletion commits.
 func (c *Client) RemoveIdentityAndUser(ctx context.Context, id *types.Identity) (uint, error) {
 	var user types.User
 	err := c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var identityQuery, userQuery *gorm.DB
-
-		// Build queries based on UserID or ProviderUsername
-		if id.UserID != 0 {
-			// Use UserID if set
-			identityQuery = tx.Where("user_id = ?", id.UserID)
-			userQuery = tx.Where("id = ?", id.UserID)
-		} else {
-			// Fall back to ProviderUsername
-			identityQuery = tx.Where("hashed_provider_user_id = ?", id.HashedProviderUserID)
-			userQuery = tx.Where("hashed_username = ?", hash.String(id.ProviderUsername))
+		userID := id.UserID
+		if userID == 0 {
+			// Find the user through the identity, matching its provider as well as its provider user ID, so that an
+			// identity from another provider with the same provider user ID is left alone. The username is never used:
+			// users can rename themselves, so a username match could delete an unrelated user.
+			var identity types.Identity
+			if err := tx.Where("hashed_provider_user_id = ? AND auth_provider_name = ? AND auth_provider_namespace = ?",
+				id.HashedProviderUserID, id.AuthProviderName, id.AuthProviderNamespace).
+				Limit(1).Find(&identity).Error; err != nil {
+				return err
+			}
+			if identity.UserID == 0 {
+				return nil
+			}
+			userID = identity.UserID
 		}
+
+		identityQuery := tx.Where("user_id = ?", userID)
+		userQuery := tx.Where("id = ?", userID)
 
 		// Attempt to delete the identity
 		if err := identityQuery.Delete(&types.Identity{}).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1125,6 +1161,9 @@ func (c *Client) RemoveIdentityAndUser(ctx context.Context, id *types.Identity) 
 
 		return nil
 	})
+	if err == nil && user.ID != 0 {
+		c.requestUsageRecount(ctx)
+	}
 	return user.ID, err
 }
 
@@ -1156,6 +1195,14 @@ func (c *Client) getDefaultRole(ctx context.Context) (types2.Role, error) {
 	}
 
 	return defaultRole.Spec.Role, nil
+}
+
+func provisionedDefaultRole(role types2.Role, source string) types2.Role {
+	if role.IsValidUserRole() {
+		return role
+	}
+	slog.Warn("Unsupported default user role, assigning Standard", "role", role, "source", source)
+	return types2.RoleBasic
 }
 
 // identityEncryptedColumns returns the columns that encryptIdentity writes, with identity's values, for an update that

@@ -216,6 +216,7 @@ export interface ScheduledAuditLogExport {
 	retentionPeriodInDays: number;
 	filters?: AuditLogExportFilterResponse;
 	llmFilters?: LLMAuditLogExportFilters;
+	lastExportedThrough?: string;
 }
 
 export type LLMAuditLogExportFilters = {
@@ -245,7 +246,7 @@ export interface BaseProvider {
 	name: string;
 	configured: boolean;
 	created: string;
-	missingEntitlements?: string[];
+	entitlementsMissing?: boolean;
 	missingConfigurationParameters?: string[];
 	optionalConfigurationParameters?: ProviderParameter[];
 	requiredConfigurationParameters?: ProviderParameter[];
@@ -499,6 +500,7 @@ export type GroupRoleAssignmentList = {
 export const Group = {
 	OWNER: 'owner',
 	ADMIN: 'admin',
+	ADMIN_READONLY: 'admin-readonly',
 	POWERUSER_PLUS: 'power-user-plus',
 	POWERUSER: 'power-user',
 	USER: 'user',
@@ -510,7 +512,8 @@ export const Role = {
 	ADMIN: 16,
 	AUDITOR: 32,
 	POWERUSER_PLUS: 64,
-	POWERUSER: 128
+	POWERUSER: 128,
+	ADMIN_READONLY: 256
 };
 
 // Image pull secrets
@@ -641,17 +644,67 @@ export interface ServerK8sSettings {
 }
 
 // Licensing
+// Limits are null when unlimited. A limit of 0 allows none.
+export interface Entitlements {
+	community: boolean;
+	enterprise: boolean;
+	cloud: boolean;
+	enterpriseAuthProviders: boolean;
+	enterpriseModelProviders: boolean;
+	users: number | null;
+	devices: number | null;
+	memoryMiB: number | null;
+	cpuMillicores: number | null;
+	auditLogRetentionDays: number | null;
+	// Not shown or enforced yet. Egress is per billing period.
+	auditLogStorageMiB: number | null;
+	networkEgressMiB: number | null;
+}
+
+export interface EntitlementsUsage {
+	users: number;
+	devices: number;
+	memoryMiB: number;
+	cpuMillicores: number;
+}
+
+export type SubscriptionStatus = 'trialing' | 'active' | 'pastDue' | 'ended';
+
+export interface Subscription {
+	plan: string;
+	status: SubscriptionStatus;
+	periodEnd?: string;
+	cancelAtPeriodEnd: boolean;
+	selfService: boolean;
+}
+
+export interface BillingSession {
+	url: string;
+}
+
 export interface License {
 	licenseKey: string;
 	source: string;
 	locked: boolean;
 	enterprise: boolean;
-	entitlements: string[] | null;
+	entitlements: Entitlements;
 	manualCheckAvailableAt?: string;
+	// A license file leaves licenseKey empty.
+	licenseFile?: boolean;
+	expiresAt?: string;
+	licenseFileError?: string;
+	airgap?: boolean;
+	// A billed environment answers with its billing status instead: the entitlements and the fields below, without
+	// the license's own fields above. Usage, subscription and syncError are for admin readers.
+	usage?: EntitlementsUsage;
+	subscription?: Subscription;
+	syncing?: boolean;
+	syncError?: string;
 }
 
 export interface LicenseManifest {
-	licenseKey: string;
+	licenseKey?: string;
+	licenseFile?: string;
 }
 
 export interface CommunityLicenseEnrollment {
@@ -716,9 +769,9 @@ export interface LLMAuditLog {
 	// providerKey names the gateway key the request was served with.
 	providerKey?: string;
 	fallback?: boolean;
-	// claudeSubscription is true when the user's Claude subscription paid for the request, which
+	// subscription is true when the user's subscription paid for the request, which
 	// was then served with no provider key.
-	claudeSubscription?: boolean;
+	subscription?: boolean;
 	userID: string;
 }
 
@@ -745,7 +798,7 @@ export type LLMAuditLogURLFilters = {
 
 // MCP capacity
 
-export type CapacitySource = 'resourceQuota' | 'deployments';
+export type CapacitySource = 'resourceQuota' | 'deployments' | 'entitlements';
 export interface MCPCapacityInfo {
 	source: CapacitySource;
 	cpuRequested?: string;
@@ -1169,17 +1222,11 @@ export const ConfigurableModelAlias = {
 } as const;
 export const ModelAliasLabels = {
 	[ModelAlias.Llm]: m.core_model_usage_llm(),
-	[ModelAlias.LlmMini]: m.core_model_usage_llm_fast(),
-	[ModelAlias.TextEmbedding]: m.core_model_usage_text_embedding(),
-	[ModelAlias.ImageGeneration]: m.core_model_usage_image_generation(),
-	[ModelAlias.Vision]: m.core_model_usage_vision()
+	[ModelAlias.LlmMini]: m.core_model_usage_llm_fast()
 } as const;
 export const ModelAliasToUsageMap = {
 	[ModelAlias.Llm]: ModelUsage.LLM,
-	[ModelAlias.LlmMini]: ModelUsage.LLM,
-	[ModelAlias.TextEmbedding]: ModelUsage.TextEmbedding,
-	[ModelAlias.ImageGeneration]: ModelUsage.ImageGeneration,
-	[ModelAlias.Vision]: ModelUsage.Vision
+	[ModelAlias.LlmMini]: ModelUsage.LLM
 } as const;
 
 // Product analytics

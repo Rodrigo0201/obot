@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,17 +32,21 @@ const (
 	MetadataContextLength   = "bifrostContextLength"
 	MetadataMaxOutputTokens = "bifrostMaxOutputTokens"
 
-	// anthropicProvider is the built-in provider that forwards Claude subscriptions.
+	// Built-in providers that forward caller subscriptions.
 	anthropicProvider = "anthropic"
+	openaiProvider    = "openai"
 )
 
 type listedModel struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	NormalizedName string `json:"normalized_name"`
-	ContextLength  int    `json:"context_length"`
-	MaxOutput      int    `json:"max_output_tokens"`
-	OwnedBy        string `json:"owned_by"`
+	// Keep the resolved base model in the last-known cache without changing wire IDs.
+	BaseModel      string  `json:"-"`
+	ID             string  `json:"id"`
+	Alias          *string `json:"alias,omitempty"`
+	Name           string  `json:"name"`
+	NormalizedName string  `json:"normalized_name"`
+	ContextLength  int     `json:"context_length"`
+	MaxOutput      int     `json:"max_output_tokens"`
+	OwnedBy        string  `json:"owned_by"`
 	Architecture   *struct {
 		Modality         string   `json:"modality"`
 		InputModalities  []string `json:"input_modalities"`
@@ -89,17 +91,55 @@ func ModelProviderResource() *v1.ModelProvider {
 // ListModels returns every model Bifrost can currently route to, in the shape the
 // provider back-population controller expects.
 func (e *Engine) ListModels(ctx context.Context) (*openai.ModelsList, error) {
-	var resp struct {
-		Data []listedModel `json:"data"`
+	// A model-sync trigger can follow a write on another replica before our resource watch reconciles it.
+	if _, err := e.Sync(ctx); err != nil {
+		// Successful provider updates remain usable after a partial failure.
+		// Keep listing them while the controller retries the failed configuration.
+		slog.Warn("failed to synchronize LLM gateway before listing models; listing available models", "error", err)
 	}
-	if err := e.Do(ctx, http.MethodGet, "/v1/models", nil, &resp); err != nil {
+	models, err := e.gatewayModels(ctx, "")
+	if err != nil {
 		return nil, fmt.Errorf("failed to list models from LLM gateway: %w", err)
+	}
+	// These views retain the catalog's JSON pricing representation used by model metadata.
+	raw, err := json.Marshal(models)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct{ Data []listedModel }
+	if err := json.Unmarshal(raw, &resp.Data); err != nil {
+		return nil, err
+	}
+
+	// ProviderExtra is intentionally absent from JSON; preserve it in the internal listing cache.
+	for i, model := range models {
+		resp.Data[i].BaseModel = azureBaseModel(model)
 	}
 
 	resp.Data = e.withLastKnownModels(ctx, resp.Data)
+	ids := make([]string, 0, len(resp.Data))
+
+	for _, model := range resp.Data {
+		ids = append(ids, model.ID)
+	}
+
+	unavailable, err := e.UnavailableModels(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	resp.Data = slices.DeleteFunc(resp.Data, func(model listedModel) bool { return unavailable[model.ID] })
+
 	// Added after the last known models are recorded: they aren't a listing of the provider,
-	// so they mustn't stand in for one once subscriptions are turned off or keys are added.
-	resp.Data = append(resp.Data, e.claudeSubscriptionModels(ctx)...)
+	// so they mustn't stand in for one once subscriptions are turned off.
+	for _, provider := range []string{anthropicProvider, openaiProvider} {
+		resp.Data = append(resp.Data, e.subscriptionModels(ctx, provider)...)
+	}
+	// A failed or empty listing may reuse cached entries. Recheck lifecycle
+	// metadata so that fallback cannot resurrect a now-unavailable model.
+	resp.Data = slices.DeleteFunc(resp.Data, func(model listedModel) bool {
+		return e.modelMetadataIsUnavailable(model.ID, model.Alias, model.BaseModel)
+	})
 
 	result := &openai.ModelsList{Models: make([]openai.Model, 0, len(resp.Data))}
 	seen := make(map[string]struct{}, len(resp.Data))
@@ -119,9 +159,14 @@ func (e *Engine) ListModels(ctx context.Context) (*openai.ModelsList, error) {
 			displayName = modelID
 		}
 
+		usageModel := modelID
+		if m.BaseModel != "" {
+			usageModel = m.BaseModel
+		}
+
 		metadata := map[string]string{
 			"displayName":    fmt.Sprintf("%s (%s)", displayName, provider),
-			"usage":          string(modelUsage(modelID, m)),
+			"usage":          string(modelUsage(usageModel, m)),
 			"dialect":        string(DialectForModel(provider, modelID)),
 			MetadataProvider: provider,
 		}
@@ -209,12 +254,8 @@ func CostFromMetadata(metadata map[string]string) (types.ModelCost, bool) {
 // the missing provider's models from Obot until the next successful sync. A configured
 // provider that lists nothing keeps its previous models; a provider that was removed doesn't.
 func (e *Engine) withLastKnownModels(ctx context.Context, listed []listedModel) []listedModel {
-	var providers struct {
-		Providers []struct {
-			Name string `json:"name"`
-		} `json:"providers"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/providers", nil, &providers); err != nil {
+	providers, err := e.ListProviders(ctx)
+	if err != nil {
 		return listed
 	}
 
@@ -226,12 +267,12 @@ func (e *Engine) withLastKnownModels(ctx context.Context, listed []listedModel) 
 
 	e.modelsLock.Lock()
 	defer e.modelsLock.Unlock()
-	current := make(map[string][]listedModel, len(providers.Providers))
-	for _, p := range providers.Providers {
-		if models, ok := byProvider[p.Name]; ok {
-			current[p.Name] = models
-		} else if previous, ok := e.lastModels[p.Name]; ok {
-			current[p.Name] = previous
+	current := make(map[string][]listedModel, len(providers))
+	for _, p := range providers {
+		if models, ok := byProvider[string(p.Name)]; ok {
+			current[string(p.Name)] = models
+		} else if previous, ok := e.lastModels[string(p.Name)]; ok {
+			current[string(p.Name)] = previous
 			listed = append(listed, previous...)
 		}
 	}
@@ -239,30 +280,37 @@ func (e *Engine) withLastKnownModels(ctx context.Context, listed []listedModel) 
 	return listed
 }
 
-// claudeSubscriptionModels lists Anthropic's models from the gateway's model catalog when
-// Claude subscriptions are allowed and the Anthropic provider has no enabled keys. The
-// gateway only learns a provider's models by listing them with a key, so an Anthropic
-// provider used only for subscriptions would otherwise have no models to grant access to.
-func (e *Engine) claudeSubscriptionModels(ctx context.Context) []listedModel {
-	if only, err := e.claudeSubscriptionsOnly(ctx); err != nil {
-		slog.Warn("failed to check whether the Anthropic provider is only used for Claude subscriptions", "error", err)
+// subscriptionModels supplies grantable catalog models while subscriptions are enabled.
+// OpenAI's API-key listing can omit Codex targets; Claude only needs the catalog without
+// enabled keys. User tokens are never used for background model sync.
+func (e *Engine) subscriptionModels(ctx context.Context, provider string) []listedModel {
+	if allowed, err := e.SubscriptionPassthrough(ctx, provider); err != nil {
+		slog.Warn("failed to check subscription provider", "provider", provider, "error", err)
 		return nil
-	} else if !only {
+	} else if !allowed {
+		return nil
+	}
+	builtin, _, enabled, err := e.subscriptionProviderKeys(ctx, provider)
+	if err != nil {
+		slog.Warn("failed to check subscription provider keys", "provider", provider, "error", err)
+		return nil
+	}
+	if !builtin || provider != openaiProvider && enabled != 0 {
 		return nil
 	}
 	catalog := e.catalog()
 	if catalog == nil {
 		return nil
 	}
-	return catalogModels(catalog, anthropicProvider)
+	return catalogModels(catalog, provider)
 }
 
 // ClaudeSubscriptionModels returns the Anthropic models listed from the model catalog while
 // the Anthropic provider is used only for Claude subscriptions, which Obot's model list has
-// too (see claudeSubscriptionModels). The gateway's own /v1/models endpoint lists a
+// too (see subscriptionModels). The gateway's own /v1/models endpoint lists a
 // provider's models with its keys, so it lists none of them.
 func (e *Engine) ClaudeSubscriptionModels(ctx context.Context) []ListedModel {
-	listed := e.claudeSubscriptionModels(ctx)
+	listed := e.subscriptionModels(ctx, anthropicProvider)
 	models := make([]ListedModel, 0, len(listed))
 	for _, m := range listed {
 		_, id, _ := strings.Cut(m.ID, "/")
@@ -271,64 +319,39 @@ func (e *Engine) ClaudeSubscriptionModels(ctx context.Context) []ListedModel {
 	return models
 }
 
-// claudeSubscriptionsOnly reports whether the built-in Anthropic provider has no enabled keys
-// and Claude subscriptions are allowed, so its only use is forwarding the subscriptions.
-func (e *Engine) claudeSubscriptionsOnly(ctx context.Context) (bool, error) {
-	if allowed, err := e.claudeSubscriptionsAllowed(ctx); err != nil || !allowed {
+// subscriptionsOnly reports whether a built-in provider is used only for subscriptions.
+func (e *Engine) subscriptionsOnly(ctx context.Context, provider string) (bool, error) {
+	if allowed, err := e.SubscriptionPassthrough(ctx, provider); err != nil || !allowed {
 		return false, err
 	}
-	return e.anthropicWithoutKeys(ctx)
-}
-
-func (e *Engine) claudeSubscriptionsAllowed(ctx context.Context) (bool, error) {
-	if e.opts.ClaudeSubscriptions == nil {
-		return false, nil
-	}
-	return e.opts.ClaudeSubscriptions(ctx)
-}
-
-// anthropicWithoutKeys reports whether the built-in Anthropic provider is configured with no
-// enabled keys. Only the built-in provider forwards subscriptions, not a custom one.
-func (e *Engine) anthropicWithoutKeys(ctx context.Context) (bool, error) {
-	builtin, _, enabled, err := e.anthropicKeys(ctx)
+	builtin, _, enabled, err := e.subscriptionProviderKeys(ctx, provider)
 	return builtin && enabled == 0, err
 }
 
-// anthropicKeys reports whether the built-in Anthropic provider is configured, and how many
-// keys it has, and how many of them are enabled.
-func (e *Engine) anthropicKeys(ctx context.Context) (builtin bool, keys, enabled int, err error) {
-	var providers struct {
-		Providers []struct {
-			Name                 string    `json:"name"`
-			CustomProviderConfig *struct{} `json:"custom_provider_config"`
-		} `json:"providers"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/providers", nil, &providers); err != nil {
+// subscriptionProviderKeys counts only a built-in provider's keys; custom providers never accept subscriptions.
+func (e *Engine) subscriptionProviderKeys(ctx context.Context, provider string) (builtin bool, keys, enabled int, err error) {
+	providers, err := e.ListProviders(ctx)
+	if err != nil {
 		return false, 0, 0, err
 	}
-	for _, p := range providers.Providers {
-		if p.Name == anthropicProvider && p.CustomProviderConfig == nil {
+	for _, p := range providers {
+		if string(p.Name) == provider && p.CustomProviderConfig == nil {
 			builtin = true
 		}
 	}
 	if !builtin {
 		return false, 0, 0, nil
 	}
-
-	var list struct {
-		Keys []struct {
-			Enabled *bool `json:"enabled"`
-		} `json:"keys"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/providers/"+anthropicProvider+"/keys", nil, &list); err != nil {
+	keysList, err := e.ListProviderKeys(ctx, provider)
+	if err != nil {
 		return false, 0, 0, err
 	}
-	for _, k := range list.Keys {
+	for _, k := range keysList {
 		if k.Enabled == nil || *k.Enabled {
 			enabled++
 		}
 	}
-	return true, len(list.Keys), enabled, nil
+	return true, len(keysList), enabled, nil
 }
 
 // catalogModels lists a provider's current chat models from the gateway's model catalog,
@@ -368,25 +391,21 @@ func catalogModels(catalog modelCatalog, provider string) []listedModel {
 
 // ConfiguredProviders returns the names of the upstream providers configured in the gateway.
 func (e *Engine) ConfiguredProviders(ctx context.Context) ([]string, error) {
-	var resp struct {
-		Providers []struct {
-			Name string `json:"name"`
-		} `json:"providers"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/providers", nil, &resp); err != nil {
+	resp, err := e.ListProviders(ctx)
+	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(resp.Providers))
-	for _, p := range resp.Providers {
-		names = append(names, p.Name)
+	names := make([]string, 0, len(resp))
+	for _, p := range resp {
+		names = append(names, string(p.Name))
 	}
-	// An Anthropic provider with no keys at all lists models only while Claude subscriptions
-	// are allowed. Once they aren't, it has none, and the models it listed for them go. One
-	// whose keys are only disabled keeps its models, like any other provider.
-	if slices.Contains(names, anthropicProvider) {
-		if allowed, err := e.claudeSubscriptionsAllowed(ctx); err == nil && !allowed {
-			if builtin, keys, _, err := e.anthropicKeys(ctx); err == nil && builtin && keys == 0 {
-				names = slices.DeleteFunc(names, func(n string) bool { return n == anthropicProvider })
+	// Subscription-only providers stop advertising models when their setting is disabled.
+	for _, provider := range []string{anthropicProvider, openaiProvider} {
+		if slices.Contains(names, provider) {
+			if allowed, err := e.SubscriptionPassthrough(ctx, provider); err == nil && !allowed {
+				if builtin, keys, _, err := e.subscriptionProviderKeys(ctx, provider); err == nil && builtin && keys == 0 {
+					names = slices.DeleteFunc(names, func(n string) bool { return n == provider })
+				}
 			}
 		}
 	}
@@ -410,27 +429,17 @@ func (e *Engine) HasUpstreamProviders(ctx context.Context) bool {
 }
 
 func (e *Engine) hasUpstreamProviders(ctx context.Context) (bool, error) {
-	var resp struct {
-		Providers []struct {
-			Name                 string `json:"name"`
-			CustomProviderConfig *struct {
-				IsKeyLess bool `json:"is_key_less"`
-			} `json:"custom_provider_config"`
-		} `json:"providers"`
-	}
-	if err := e.Do(ctx, http.MethodGet, "/api/providers", nil, &resp); err != nil {
+	resp, err := e.ListProviders(ctx)
+	if err != nil {
 		return false, err
 	}
-	for _, p := range resp.Providers {
+	for _, p := range resp {
 		if p.CustomProviderConfig != nil && p.CustomProviderConfig.IsKeyLess {
 			return true, nil
 		}
-		var keys struct {
-			Keys []json.RawMessage `json:"keys"`
-		}
-		if err := e.Do(ctx, http.MethodGet, "/api/providers/"+url.PathEscape(p.Name)+"/keys", nil, &keys); err != nil {
+		if keys, err := e.ListProviderKeys(ctx, string(p.Name)); err != nil {
 			return false, err
-		} else if len(keys.Keys) > 0 {
+		} else if len(keys) > 0 {
 			return true, nil
 		}
 		// Keyless built-in providers such as Ollama and vLLM are usable without keys.
@@ -438,6 +447,11 @@ func (e *Engine) hasUpstreamProviders(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 	}
-	// An Anthropic provider without keys is usable for Claude subscriptions.
-	return e.claudeSubscriptionsOnly(ctx)
+	// A built-in subscription provider can be used without configured keys.
+	for _, provider := range []string{anthropicProvider, openaiProvider} {
+		if only, err := e.subscriptionsOnly(ctx, provider); err != nil || only {
+			return only, err
+		}
+	}
+	return false, nil
 }

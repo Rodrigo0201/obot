@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -32,8 +33,8 @@ import (
 	"github.com/obot-platform/obot/pkg/api/server"
 	"github.com/obot-platform/obot/pkg/api/server/audit"
 	"github.com/obot-platform/obot/pkg/api/server/ratelimiter"
+	"github.com/obot-platform/obot/pkg/billing"
 	"github.com/obot-platform/obot/pkg/bootstrap"
-	"github.com/obot-platform/obot/pkg/controller/handlers/providerconfigurationchange"
 	"github.com/obot-platform/obot/pkg/encryption"
 	"github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/gateway/db"
@@ -44,14 +45,15 @@ import (
 	"github.com/obot-platform/obot/pkg/guardrails"
 	"github.com/obot-platform/obot/pkg/hash"
 	"github.com/obot-platform/obot/pkg/imagepullsecrets"
+	"github.com/obot-platform/obot/pkg/imageregistry"
 	"github.com/obot-platform/obot/pkg/jwt/persistent"
 	"github.com/obot-platform/obot/pkg/license"
+	llmcoreclient "github.com/obot-platform/obot/pkg/llmcore/client"
 	"github.com/obot-platform/obot/pkg/llmengine"
 	"github.com/obot-platform/obot/pkg/localauth"
 	"github.com/obot-platform/obot/pkg/logutil"
 	"github.com/obot-platform/obot/pkg/mcp"
 	"github.com/obot-platform/obot/pkg/mcptester"
-	"github.com/obot-platform/obot/pkg/messagepolicy"
 	"github.com/obot-platform/obot/pkg/modelaccesspolicy"
 	"github.com/obot-platform/obot/pkg/otel"
 	"github.com/obot-platform/obot/pkg/producttelemetry"
@@ -87,6 +89,15 @@ import (
 
 const (
 	leaderElectionRequestTimeout = 15 * time.Second
+
+	mcpCatalogGitHubURL       = "https://github.com/obot-platform/mcp-catalog"
+	systemMCPCatalogGitHubURL = "https://github.com/obot-platform/system-mcp-catalog"
+
+	// systemMCPCatalogImagePath is the copy of the system MCP catalog the image ships.
+	systemMCPCatalogImagePath = "/system-mcp-catalog"
+
+	// defaultModelDataURL is LLMGatewayModelDataURL's default; keep them in sync.
+	defaultModelDataURL = "https://upgrade-server.obot.ai/v1/model-data"
 )
 
 type (
@@ -101,6 +112,8 @@ type (
 type Config struct {
 	GitMaxRepoSizeMB                               int      `usage:"Maximum git repository size in MB" default:"100" name:"git-max-repo-size-mb"`
 	ModelProxyURL                                  string   `usage:"MCP Tester model proxy base URL; empty disables the model proxy" default:"https://model-service.obot.ai"`
+	BillingURL                                     string   `usage:"Obot Cloud billing service URL" default:"https://billing.obot.ai" hidden:"true"`
+	BillingKey                                     string   `usage:"This environment's Obot Cloud billing key; billing is off unless it's set" hidden:"true"`
 	HTTPListenPort                                 int      `usage:"HTTP port to listen on" default:"8080" name:"http-listen-port"`
 	AllowedOrigin                                  string   `usage:"Allowed origin for CORS"`
 	ProviderRegistries                             []string `usage:"Local filesystem paths to provider registries (directories) to load providers from"`
@@ -115,6 +128,8 @@ type Config struct {
 	MCPOAuthClientNativeExceptions []string              `usage:"Additional Client ID Metadata Document URLs that default to the native application type when application_type is omitted"`
 	ForceDynamicClient             bool                  `usage:"Force Dynamic Client Registration for MCP OAuth instead of Client ID Metadata Documents"`
 	ProductAnalyticsMode           producttelemetry.Mode `usage:"Product analytics mode: consent, on, or off" default:"consent" env:"OBOT_SERVER_PRODUCT_ANALYTICS_MODE"`
+	Airgap                         bool                  `usage:"Air-gapped installation: never contact Obot's services (product analytics, update checks, model price downloads, the MCP Tester model proxy, and license keys, so only a license file licenses it), and set up new installations without Obot's MCP catalog and with the system MCP catalog that ships in the image" default:"false" env:"OBOT_SERVER_AIRGAP"`
+	ImageRegistry                  string                `usage:"Registry that mirrors Obot's images, such as registry.example.com/mirror; Obot pulls the MCP base, Claude runner, Substrate worker, and system MCP catalog images under ghcr.io/obot-platform from there instead" env:"OBOT_SERVER_IMAGE_REGISTRY"`
 
 	DevMode              bool   `usage:"Enable development mode" default:"false" name:"dev-mode" env:"OBOT_DEV_MODE"`
 	DevUIPort            int    `usage:"The port on localhost running the dev instance of the UI" default:"5174"`
@@ -125,7 +140,7 @@ type Config struct {
 
 	DefaultMCPCatalogPath       string `usage:"The path to the default MCP catalog (accessible to all users)" default:""`
 	DefaultSystemMCPCatalogPath string `usage:"The path to the default System MCP catalog" default:""`
-	MDMAssetSource              string `usage:"The source for MDM assets (a local directory, a tar archive path, or an HTTP(S) tarball URL)" default:"https://github.com/obot-platform/obot-sentry/releases/download/v0.1.8/mdm-assets.tar.gz" env:"OBOT_SERVER_MDM_ASSET_SOURCE"`
+	MDMAssetSource              string `usage:"The source for MDM assets (a local directory, a tar archive path, or an HTTP(S) tarball URL)" default:"https://github.com/obot-platform/obot-sentry/releases/download/v0.1.13/mdm-assets.tar.gz" env:"OBOT_SERVER_MDM_ASSET_SOURCE"`
 	DefaultSkillRepoURL         string `usage:"The default skill repository URL (must be HTTPS GitHub URL)" default:"https://github.com/obot-platform/skills" env:"OBOT_DEFAULT_SKILL_REPO_URL"`
 	DefaultSkillRepoRef         string `usage:"The ref (branch/tag) for the default skill repository" default:"" env:"OBOT_DEFAULT_SKILL_REPO_REF"`
 	DisableUpdateCheck          bool   `usage:"Disable Obot server update checks"`
@@ -133,9 +148,8 @@ type Config struct {
 	EgressAuditLogRetentionDays int    `usage:"Days to retain egress audit logs (0 disables cleanup)." default:"90"`
 	LLMAuditLogRetentionDays    int    `usage:"Number of days to retain LLM audit logs (0 to disable cleanup)." default:"90"`
 	DisableLLMAuditLog          bool   `usage:"Disable LLM gateway audit logging" default:"false"`
-	LLMGatewayDataDir           string `usage:"Directory for the embedded LLM gateway's configuration and, without a Postgres DSN, its SQLite stores (default: $XDG_DATA_HOME/obot/llm-gateway)" name:"llm-gateway-data-dir" env:"OBOT_SERVER_LLM_GATEWAY_DATA_DIR"`
-	LLMGatewayPostgresDSN       string `usage:"Postgres DSN for the embedded LLM gateway's configuration store. Must be a different database from Obot's. When Obot uses Postgres and this is unset, a <database>_llm_gateway database is created on the same server" name:"llm-gateway-postgres-dsn" env:"OBOT_SERVER_LLM_GATEWAY_POSTGRES_DSN"`
-	LLMGatewayEncryptionKey     string `usage:"Key used by the embedded LLM gateway to encrypt provider keys at rest. Set it before the first start: changing it makes stored provider keys unreadable (default: generated, and stored in Obot's database when the gateway uses Postgres, otherwise in the data dir)" name:"llm-gateway-encryption-key" env:"OBOT_SERVER_LLM_GATEWAY_ENCRYPTION_KEY"`
+	DisableMCPAuditLog          bool   `usage:"Disable MCP audit logging (MCP gateway traffic and local-agent tool calls reported by managed devices)" default:"false"`
+	LLMGatewayDataDir           string `usage:"Directory for LLM gateway model pricing and capability files (default: $XDG_DATA_HOME/obot/llm-gateway)" name:"llm-gateway-data-dir" env:"OBOT_SERVER_LLM_GATEWAY_DATA_DIR"`
 	LLMGatewayLogLevel          string `usage:"Log level for the embedded LLM gateway (debug, info, warn, error)" name:"llm-gateway-log-level" default:"warn" env:"OBOT_SERVER_LLM_GATEWAY_LOG_LEVEL"`
 	LLMGatewayModelDataURL      string `usage:"Where the LLM gateway refreshes model prices and capabilities from, every 6 hours. Set to off to use only the prices bundled with Obot" name:"llm-gateway-model-data-url" default:"https://upgrade-server.obot.ai/v1/model-data" env:"OBOT_SERVER_LLM_GATEWAY_MODEL_DATA_URL"`
 	DeviceScanRetentionDays     int    `usage:"Number of days to retain submitted device scans (0 to disable cleanup)." default:"90"`
@@ -205,9 +219,12 @@ type Services struct {
 	AuthEnabled                 bool
 	DefaultMCPCatalogPath       string
 	DefaultSystemMCPCatalogPath string
+	ImageRegistry               string
 	MDMAssetSource              string
 	DefaultSkillRepoURL         string
 	DefaultSkillRepoRef         string
+	// EgressAuditLogRetentionDays is how long egress audit logs are kept. 0 keeps them forever.
+	EgressAuditLogRetentionDays int
 
 	// Used for indexed lookups of access control rules.
 	AccessControlRuleHelper *accesscontrolrule.Helper
@@ -267,9 +284,13 @@ type Services struct {
 	SingleUserIdleServerShutdownInterval time.Duration
 	MultiUserIdleServerShutdownInterval  time.Duration
 
-	// License provider
 	LicenseProvider *license.Provider
-	VersionChecker  *upgrade.VersionChecker
+	// BillingProvider is the environment's subscription, or nil when the environment isn't billed.
+	BillingProvider *billing.Provider
+	// EntitlementProvider provides what the environment may do: BillingProvider when it's billed, otherwise
+	// LicenseProvider.
+	EntitlementProvider client.EntitlementProvider
+	VersionChecker      *upgrade.VersionChecker
 
 	ModelProxyConfiguredURL string
 	ModelProxyURL           *url.URL
@@ -418,7 +439,59 @@ func parsePodSchedulingJSONFields(affinityJSON, tolerationsJSON, resourcesJSON, 
 	return affinity, tolerations, resources, runtimeClassNameValue, nil
 }
 
+// applyAirgap turns off everything that contacts Obot's services. license.Config.WithAirgap handles licensing.
+// The default catalogs only apply to new installations, since they're created at first startup.
+func applyAirgap(config Config) Config {
+	if !config.Airgap {
+		return config
+	}
+
+	config.ProductAnalyticsMode = producttelemetry.ModeOff
+	config.ModelProxyURL = ""
+	config.DisableUpdateCheck = true
+	// Obot bundles the model data. Keep any other URL, which is the operator's own mirror.
+	if strings.TrimRight(strings.TrimSpace(config.LLMGatewayModelDataURL), "/") == defaultModelDataURL {
+		config.LLMGatewayModelDataURL = "off"
+	}
+	if isGitHubCatalog(config.DefaultMCPCatalogPath, mcpCatalogGitHubURL) {
+		config.DefaultMCPCatalogPath = ""
+	}
+	if config.DefaultSystemMCPCatalogPath == "" || isGitHubCatalog(config.DefaultSystemMCPCatalogPath, systemMCPCatalogGitHubURL) {
+		config.DefaultSystemMCPCatalogPath = systemMCPCatalogImagePath
+	}
+	return config
+}
+
+func isGitHubCatalog(path, repoURL string) bool {
+	path = strings.TrimRight(path, "/")
+	return path == repoURL || strings.HasPrefix(path, repoURL+"/")
+}
+
+// ImageSettings returns the Config fields ending in Image. The mirror rewrite and the release's image list both use it.
+func ImageSettings() []reflect.StructField {
+	var settings []reflect.StructField
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[Config]()) {
+		if field.Type.Kind() == reflect.String && strings.HasSuffix(field.Name, "Image") {
+			settings = append(settings, field)
+		}
+	}
+	return settings
+}
+
+func applyImageRegistry(config Config) Config {
+	value := reflect.ValueOf(&config).Elem()
+	for _, setting := range ImageSettings() {
+		image := value.FieldByIndex(setting.Index)
+		image.SetString(imageregistry.Rewrite(image.String(), config.ImageRegistry))
+	}
+	return config
+}
+
 func New(ctx context.Context, config Config) (*Services, error) {
+	if err := imageregistry.Validate(config.ImageRegistry); err != nil {
+		return nil, err
+	}
+	config = applyImageRegistry(applyAirgap(config))
 	if config.GitMaxRepoSizeMB <= 0 || int64(config.GitMaxRepoSizeMB) > math.MaxInt64/(1024*1024) {
 		return nil, fmt.Errorf("git-max-repo-size-mb must be positive and no greater than %d", int64(math.MaxInt64)/(1024*1024))
 	}
@@ -536,18 +609,11 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	if config.Hostname == "" {
 		config.Hostname = fmt.Sprintf("http://localhost:%d", config.HTTPListenPort)
 	}
+	config.Hostname = withURLScheme(config.Hostname)
 	if config.UIHostname == "" {
 		config.UIHostname = config.Hostname
 	}
-
-	if strings.HasPrefix(config.Hostname, "localhost") || strings.HasPrefix(config.Hostname, "127.0.0.1") {
-		config.Hostname = "http://" + config.Hostname
-	} else if !strings.HasPrefix(config.Hostname, "http") {
-		config.Hostname = "https://" + config.Hostname
-	}
-	if !strings.HasPrefix(config.UIHostname, "http") {
-		config.UIHostname = "https://" + config.UIHostname
-	}
+	config.UIHostname = withURLScheme(config.UIHostname)
 
 	var electionConfig *leader.ElectionConfig
 	if config.ElectionFile != "" {
@@ -593,6 +659,9 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		config.DeviceScanRetentionDays,
 		!config.DisableLLMAuditLog,
 	)
+	if config.DisableMCPAuditLog {
+		gatewayClient.DisableMCPAuditLog()
+	}
 	go scimsetup.RunGroupSubjectCleanups(ctx, gatewayClient, storageClient)
 
 	if err := migrateGPTScriptCredentials(ctx, gatewayClient, gatewayDB, config.DSN); err != nil {
@@ -936,9 +1005,22 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, err
 	}
 
-	licenseProvider, err := license.NewProvider(ctx, gatewayClient, license.Config(config.LicenseConfig))
+	licenseProvider, err := license.NewProvider(ctx, gatewayClient, license.Config(config.LicenseConfig).WithAirgap(config.Airgap))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create license provider: %w", err)
+	}
+	// The environment is billed when a billing key is set. Its subscription then provides the entitlements in place
+	// of the license, it can be restricted, and storage admits writes that use compute within its limits. A license
+	// doesn't limit compute.
+	var (
+		billingProvider     *billing.Provider
+		entitlementProvider client.EntitlementProvider = licenseProvider
+		restriction         authn.Restriction
+	)
+	if config.BillingKey != "" {
+		billingProvider = billing.NewProvider(billing.NewClient(config.BillingURL, config.BillingKey), r.Backend(), storageClient)
+		entitlementProvider, restriction = billingProvider, billingProvider
+		storageServices.Admission.Set(mcp.NewComputeAdmitter(storageClient, billingProvider, gatewayClient.WithComputeLock))
 	}
 
 	providerDispatcher := dispatcher.New(mcpSessionManager, storageClient, gatewayClient, licenseProvider, config.Hostname, system.LocalServerURL(config.HTTPListenPort), postgresDSN)
@@ -946,8 +1028,8 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	bifrostEngine := llmengine.New()
 	providerDispatcher.RegisterBuiltinModelProvider(system.DefaultNamespace, system.LLMGatewayModelProvider, bifrostEngine)
 
-	// Message policies are now LLM judge guardrails, evaluated with the message policy judge.
-	judge := messagepolicy.NewHelper(storageClient, bifrostEngine)
+	// LLM judge guardrails use the configured default models through the gateway.
+	judge := guardrails.NewJudge(storageClient, bifrostEngine)
 	guardrailEngine := guardrails.New(gatewayClient, judge)
 	go backfillIdentityGroupLookupIDHashes(ctx, gatewayClient)
 	go func() {
@@ -966,48 +1048,33 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		// Bootstrapping contacts configured providers to list their models, so it runs in
 		// the background; requests made before it finishes get a 503.
 		go func() {
-			gatewayDSN := config.LLMGatewayPostgresDSN
-			if gatewayDSN == "" && postgresDSN != "" {
-				// Keep the gateway's state in Postgres alongside Obot's so every replica shares
-				// it. There's no fallback to SQLite: with several replicas, each would have its
-				// own providers, keys and routing.
-				derived, err := llmengine.DerivePostgresDSN(ctx, postgresDSN)
-				if err != nil {
-					bifrostEngine.Fail(err)
-					return
-				}
-				gatewayDSN = derived
+			coreStore, err := llmcoreclient.New(storageClient, gatewayClient)
+			if err != nil {
+				bifrostEngine.Fail(err)
+				return
 			}
-			var sharedKeys llmengine.SharedKeyStore
-			if gatewayDSN != "" {
-				// Every replica shares the stores, so they must share the encryption key.
-				sharedKeys = llmengine.CredentialKeyStore(ctx, gatewayClient)
+
+			if err := gatewayClient.MigrateLLMGatewaySubscriptions(ctx, coreStore); err != nil {
+				bifrostEngine.Fail(err)
+				return
 			}
+
 			modelDataURL, err := modeldata.RefreshURL(config.LLMGatewayModelDataURL)
 			if err != nil {
 				bifrostEngine.Fail(err)
 				return
 			}
 			_ = bifrostEngine.Start(ctx, llmengine.Options{
-				DataDir:       dataDir,
-				PostgresDSN:   gatewayDSN,
-				EncryptionKey: config.LLMGatewayEncryptionKey,
-				SharedKeys:    sharedKeys,
-				LogLevel:      config.LLMGatewayLogLevel,
-				ModelDataURL:  modelDataURL,
+				DataDir: dataDir,
+				Store:   coreStore,
+				TriggerModelSync: func(ctx context.Context) error {
+					return llmengine.TriggerModelSync(ctx, storageClient)
+				},
+				LogLevel:     config.LLMGatewayLogLevel,
+				ModelDataURL: modelDataURL,
 				// Guardrails are part of the gateway: it doesn't serve until they're in place.
 				FirstPlugin: guardrailInput,
 				LastPlugin:  guardrailOutput,
-				CurrentRevision: func(ctx context.Context) (int64, error) {
-					return providerconfigurationchange.CurrentLLMGatewayRevision(ctx, storageClient)
-				},
-				// Replicas that start together boot one at a time, and not while another
-				// changes the configuration.
-				WithLock: gatewayClient.WithLLMGatewayLock,
-				ClaudeSubscriptions: func(ctx context.Context) (bool, error) {
-					settings, err := gatewayClient.GetLLMGatewaySettings(ctx)
-					return settings.SubscriptionPassthrough, err
-				},
 			})
 		}()
 	}
@@ -1034,11 +1101,11 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	authenticators := gserver.NewGatewayTokenReviewer(gatewayClient, providerDispatcher)
 	var localAuthProvider *localauth.Provider
 	if config.EnableAuthentication {
-		proxyManager = proxy.NewProxyManager(providerDispatcher)
+		proxyManager = proxy.NewProxyManager(providerDispatcher, config.Hostname, config.UIHostname)
 
 		// The local auth provider runs in-process, rather than as a daemon launched from the
 		// provider registry, so that it can use Obot's own database for users and sessions.
-		localAuthProvider, err = localauth.New(gatewayClient, config.Hostname)
+		localAuthProvider, err = localauth.New(gatewayClient, config.Hostname, config.UIHostname)
 		if err != nil {
 			return nil, err
 		}
@@ -1067,7 +1134,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		// Token Auth + OAuth auth
 		authenticators = union.NewFailOnError(authenticators, proxyManager)
 		// Add gateway user info
-		authenticators = client.NewUserDecorator(authenticators, gatewayClient, licenseProvider)
+		authenticators = client.NewUserDecorator(authenticators, gatewayClient, entitlementProvider)
 		// Tunnel credentials are non-user principals and must be handled after
 		// the user decorator. Authorization restricts them to tunnel setup only.
 		authenticators = union.New(authenticators, tunnel.NewTunnelAuthenticator(storageClient))
@@ -1091,10 +1158,10 @@ func New(ctx context.Context, config Config) (*Services, error) {
 
 		// Clean up "nobody" user from previous "Authentication Disabled" runs.
 		// This reduces the chance that someone could authenticate as "nobody" and get admin access once authentication
-		// is enabled.
+		// is enabled. The user is found through its identity, which authn.NoAuth created with the provider user ID
+		// "nobody" and no auth provider (the empty name and namespace here), never by username, so a real user who
+		// renamed themself to "nobody" is not deleted.
 		if id, err := gatewayClient.RemoveIdentityAndUser(ctx, &types.Identity{
-			ProviderUsername:     "nobody",
-			ProviderUserID:       "nobody",
 			HashedProviderUserID: hash.String("nobody"),
 		}); err != nil {
 			return nil, fmt.Errorf(`failed to remove "nobody" user and identity from database: %w`, err)
@@ -1114,7 +1181,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		// "Authentication Disabled" flow
 
 		// Add gateway user info if token auth worked
-		authenticators = client.NewUserDecorator(authenticators, gatewayClient, licenseProvider)
+		authenticators = client.NewUserDecorator(authenticators, gatewayClient, entitlementProvider)
 
 		// Tunnel authenticator
 		authenticators = union.New(authenticators, tunnel.NewTunnelAuthenticator(storageClient))
@@ -1141,9 +1208,10 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	// just-in-time user creation applies there. Off SCIM routes, it declines.
 	authenticators = union.NewFailOnError(scim.NewAuthenticator(gatewayClient), authenticators)
 
-	// Deny disabled and deleted users whichever credential they present. This wraps the complete chain so that it
-	// runs once per request, after authentication and before authorization.
-	authenticators = authn.NewAdmissionCheck(authenticators)
+	// Deny disabled and deleted users whichever credential they present, and while the environment is restricted,
+	// users who aren't admins or owners. This wraps the complete chain so that it runs once per request, after
+	// authentication and before authorization.
+	authenticators = authn.NewAdmissionCheck(authenticators, restriction)
 
 	auditLogger, err := audit.New(ctx, audit.Options(config.AuditConfig))
 	if err != nil {
@@ -1209,8 +1277,9 @@ func New(ctx context.Context, config Config) (*Services, error) {
 			auditLogger,
 			rateLimiter,
 			config.Hostname,
+			config.UIHostname,
 			oauthServerConfig.ScopesSupported,
-			licenseProvider,
+			entitlementProvider,
 		),
 		GatewayClient:                gatewayClient,
 		ProxyManager:                 proxyManager,
@@ -1230,6 +1299,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		DevUIPort:                    devPort,
 		DevMode:                      config.DevMode,
 		UserUIPort:                   config.UserUIPort,
+		EgressAuditLogRetentionDays:  config.EgressAuditLogRetentionDays,
 		ProviderRegistryPaths:        config.ProviderRegistries,
 		GatewayServer:                gatewayServer,
 		AuthEnabled:                  config.EnableAuthentication,
@@ -1242,13 +1312,14 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		GitMaxRepoSizeMB:               config.GitMaxRepoSizeMB,
 		MDMAssetSource:                 config.MDMAssetSource,
 		DefaultSystemMCPCatalogPath:    config.DefaultSystemMCPCatalogPath,
+		ImageRegistry:                  config.ImageRegistry,
 		DefaultSkillRepoURL:            config.DefaultSkillRepoURL,
 		DefaultSkillRepoRef:            config.DefaultSkillRepoRef,
 		MCPOAuthClientSecretExpiration: oauthClientExpiration,
 		MCPOAuthClientNativeExceptions: config.MCPOAuthClientNativeExceptions,
 		ForceDynamicClient:             config.ForceDynamicClient,
 		ProductTelemetryConsent:        telemetryConsent,
-		ProductTelemetryPublisher:      producttelemetry.NewPublisher(ctx, telemetryConsent, gatewayClient, storageClient, licenseProvider, config.MCPRuntimeBackend),
+		ProductTelemetryPublisher:      producttelemetry.NewPublisher(ctx, telemetryConsent, gatewayClient, storageClient, entitlementProvider, config.MCPRuntimeBackend),
 		AccessControlRuleHelper:        acrHelper,
 		ModelAccessPolicyHelper:        mapHelper,
 
@@ -1281,6 +1352,8 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		MCPNetworkPolicyProviderChartPath:    config.MCPNetworkPolicyProviderChartPath,
 		MCPNetworkPolicyProviderValues:       config.MCPNetworkPolicyProviderValues,
 		LicenseProvider:                      licenseProvider,
+		BillingProvider:                      billingProvider,
+		EntitlementProvider:                  entitlementProvider,
 		VersionChecker:                       versionChecker,
 	}
 
@@ -1513,5 +1586,18 @@ func migrateMessagePolicies(ctx context.Context, storageClient kclient.Client, g
 			return
 		case <-time.After(10 * time.Second):
 		}
+	}
+}
+
+// withURLScheme returns hostname as a URL: unchanged if it has an http:// or https:// scheme, with http for localhost, and
+// with https otherwise.
+func withURLScheme(hostname string) string {
+	switch {
+	case strings.HasPrefix(hostname, "http://"), strings.HasPrefix(hostname, "https://"):
+		return hostname
+	case strings.HasPrefix(hostname, "localhost"), strings.HasPrefix(hostname, "127.0.0.1"):
+		return "http://" + hostname
+	default:
+		return "https://" + hostname
 	}
 }

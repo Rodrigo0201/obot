@@ -27,6 +27,7 @@ import (
 	"gorm.io/gorm"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	kuser "k8s.io/apiserver/pkg/authentication/user"
@@ -314,6 +315,10 @@ func newRecordingMCPAuthChecker(oauthURL string) *recordingMCPAuthChecker {
 	return &recordingMCPAuthChecker{oauthURL: oauthURL}
 }
 
+func (c *recordingMCPAuthChecker) CheckForMCPToolAuth(req api.Context, server v1.MCPServer, config mcp.ServerConfig, userID, mcpID, authRequestID string) (string, error) {
+	return c.CheckForMCPAuth(req, server, config, userID, mcpID, authRequestID)
+}
+
 func (c *recordingMCPAuthChecker) CheckForMCPAuth(_ api.Context, server v1.MCPServer, config mcp.ServerConfig, _, _, _ string) (string, error) {
 	c.server = server
 	c.config = config
@@ -397,10 +402,21 @@ func (r *recordingMCPServerTrigger) Trigger(_ context.Context, _ schema.GroupVer
 
 func newVMCPActionSessionManager(t *testing.T, objects ...kclient.Object) (*mcp.SessionManager, kclient.WithWatch, *gatewayclient.Client) {
 	t.Helper()
+	return newVMCPActionSessionManagerWithScheme(t, storagescheme.Scheme, objects...)
+}
+
+func newVMCPActionSessionManagerWithScheme(t *testing.T, scheme *runtime.Scheme, objects ...kclient.Object) (*mcp.SessionManager, kclient.WithWatch, *gatewayclient.Client) {
+	t.Helper()
 
 	storageClient := &vmcpActionInitialEventsClient{WithWatch: clientfake.NewClientBuilder().
-		WithScheme(storagescheme.Scheme).
+		WithScheme(scheme).
 		WithStatusSubresource(&v1.MCPServerInstance{}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.mcpServerName", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.MCPServerName}
+		}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.userID", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.UserID}
+		}).
 		WithIndex(&v1.MCPServerInstance{}, "spec.vmcpInstanceID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServerInstance).Spec.VMCPInstanceID} }).
 		WithIndex(&v1.MCPServer{}, "spec.vmcpID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServer).Spec.VMCPID} }).
 		WithIndex(&v1.VMCPInstance{}, "spec.userID", func(obj kclient.Object) []string {

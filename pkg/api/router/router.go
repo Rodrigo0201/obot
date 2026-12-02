@@ -10,7 +10,7 @@ import (
 	"github.com/obot-platform/obot/pkg/api/handlers/registry"
 	"github.com/obot-platform/obot/pkg/api/handlers/setup"
 	"github.com/obot-platform/obot/pkg/api/handlers/wellknown"
-	"github.com/obot-platform/obot/pkg/controller/handlers/providerconfigurationchange"
+	"github.com/obot-platform/obot/pkg/mcp"
 	"github.com/obot-platform/obot/pkg/scim"
 	scimsetup "github.com/obot-platform/obot/pkg/scim/setup"
 	"github.com/obot-platform/obot/pkg/services"
@@ -36,6 +36,8 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 		GatewayClient:             services.GatewayClient,
 		StorageClient:             services.StorageClient,
 		LicenseProvider:           services.LicenseProvider,
+		BillingProvider:           services.BillingProvider,
+		EntitlementProvider:       services.EntitlementProvider,
 		PostgresDSN:               services.PostgresDSN,
 		Engine:                    services.MCPRuntimeBackend,
 		MCPNetworkPolicyEnabled:   services.MCPNetworkPolicyEnabled,
@@ -69,7 +71,9 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	}
 
 	models := handlers.NewModelHandler(services.ModelAccessPolicyHelper)
-	mcpCatalogs := handlers.NewMCPCatalogHandler(services.DefaultMCPCatalogPath, services.ServerURL, services.MCPRuntimeBackend, services.MCPSessionManager, oauthChecker, services.GatewayClient, services.AccessControlRuleHelper, services.MCPSecretBindingAllowedLabel)
+	// Capacity is shown against the entitlements' memory and CPU when they limit either.
+	capacity := mcp.NewComputeCapacity(services.MCPSessionManager, services.EntitlementProvider, services.Router.Backend())
+	mcpCatalogs := handlers.NewMCPCatalogHandler(services.DefaultMCPCatalogPath, services.ServerURL, services.MCPRuntimeBackend, services.MCPSessionManager, oauthChecker, services.GatewayClient, services.AccessControlRuleHelper, services.MCPSecretBindingAllowedLabel, capacity)
 	systemMCPCatalogs := handlers.NewSystemMCPCatalogHandler(services.DefaultSystemMCPCatalogPath, services.MCPSessionManager)
 	accessControlRules := handlers.NewAccessControlRuleHandler()
 	skillRepositories := handlers.NewSkillRepositoryHandler()
@@ -78,8 +82,8 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	skills := handlers.NewSkillHandler(services.GitMaxRepoSizeMB, services.SkillAccessRuleHelper)
 	powerUserWorkspaces := handlers.NewPowerUserWorkspaceHandler(services.AccessControlRuleHelper, services.MCPSecretBindingAllowedLabel)
 	mcpWebhookValidations := handlers.NewMCPWebhookValidationHandler(services.MCPSessionManager)
-	availableModels := handlers.NewAvailableModelsHandler(services.ProviderDispatcher, services.LicenseProvider)
-	modelProviders := handlers.NewModelProviderHandler(services.ProviderDispatcher, services.LicenseProvider)
+	availableModels := handlers.NewAvailableModelsHandler(services.ProviderDispatcher, services.EntitlementProvider)
+	modelProviders := handlers.NewModelProviderHandler(services.ProviderDispatcher, services.EntitlementProvider)
 	modelAccessPolicies := handlers.NewModelAccessPolicyHandler()
 	vmcps := handlers.NewVMCPHandler(services.AccessControlRuleHelper, services.MCPRuntimeBackend, services.MCPSecretBindingAllowedLabel)
 	vmcpInstances := handlers.NewVMCPInstanceHandler()
@@ -88,8 +92,8 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	mdmAssets := handlers.NewMDMAssetHandler()
 	mdmConfigurations := handlers.NewMDMConfigurationsHandler(services.ServerURL)
 	mdmDevices := handlers.NewMDMDevicesHandler()
-	deviceEnroll := handlers.NewDeviceEnrollHandler(services.LicenseProvider)
-	authProviders := handlers.NewAuthProviderHandler(services.ProviderDispatcher, services.PostgresDSN, services.LicenseProvider)
+	deviceEnroll := handlers.NewDeviceEnrollHandler(services.EntitlementProvider)
+	authProviders := handlers.NewAuthProviderHandler(services.ProviderDispatcher, services.PostgresDSN, services.EntitlementProvider)
 	localAuth := handlers.NewLocalAuthHandler(services.LocalAuthProvider)
 	defaultModelAliases := handlers.NewDefaultModelAliasHandler()
 	images := handlers.NewImageHandler()
@@ -114,7 +118,7 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	serverInstances := handlers.NewServerInstancesHandler()
 	systemMCPServers := handlers.NewSystemMCPServerHandler(services.MCPSessionManager, services.MCPSecretBindingAllowedLabel)
 	userDefaultRoleSettings := handlers.NewUserDefaultRoleSettingHandler()
-	setupHandler := setup.NewHandler(services.ServerURL, services.Bootstrapper, services.ProviderDispatcher)
+	setupHandler := setup.NewHandler(services.ServerURL, services.Bootstrapper, services.ProviderDispatcher, services.LocalAuthProvider)
 	registryHandler := registry.NewHandler(services.ServerURL)
 	oauthClients := handlers.NewOAuthClientsHandler(services.OAuthServerConfig, services.ServerURL)
 	imagePullSecretsHandler := handlers.NewImagePullSecretHandler(services.MCPRuntimeBackend, services.MCPImagePullSecrets, services.MCPServerNamespace, services.ServiceNamespace, services.ServiceAccountName, services.LocalK8sClient, services.ServiceAccountIssuerURL, services.ServiceAccountIssuerError)
@@ -133,11 +137,18 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	mux.HandleFunc("GET /api/version", version.GetVersion)
 
 	// License
-	mux.HandleFunc("GET /api/license", licenseHandler.Get)
-	mux.HandleFunc("PUT /api/license", licenseHandler.Update)
-	mux.HandleFunc("POST /api/license", licenseHandler.CheckLicense)
-	mux.HandleFunc("POST /api/license/community", licenseHandler.CreateCommunityLicense)
-	mux.HandleFunc("DELETE /api/license", licenseHandler.Delete)
+	if services.BillingProvider != nil {
+		billingHandler := handlers.NewBillingHandler(services.BillingProvider.Client, services.ServerURL)
+		mux.HandleFunc("GET /api/license", billingHandler.Get)
+		mux.HandleFunc("POST /api/license", billingHandler.Check)
+		mux.HandleFunc("POST /api/license/manage", billingHandler.Manage)
+	} else {
+		mux.HandleFunc("GET /api/license", licenseHandler.Get)
+		mux.HandleFunc("PUT /api/license", licenseHandler.Update)
+		mux.HandleFunc("POST /api/license", licenseHandler.CheckLicense)
+		mux.HandleFunc("POST /api/license/community", licenseHandler.CreateCommunityLicense)
+		mux.HandleFunc("DELETE /api/license", licenseHandler.Delete)
+	}
 
 	// Tunnel management (admin/owner only).
 	// /api/tunnels gives information about the connected tunnels
@@ -157,7 +168,7 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 
 	// The SCIM endpoint, authenticated only by the SCIM connection's bearer token and authorized only for that
 	// connection's principal.
-	scimHandler := scim.NewHandler(services.GatewayClient, scim.NewEnvironment(services.ProviderDispatcher, services.LicenseProvider, services.StorageClient), services.ServerURL)
+	scimHandler := scim.NewHandler(services.GatewayClient, scim.NewEnvironment(services.ProviderDispatcher, services.EntitlementProvider, services.StorageClient), services.ServerURL)
 	mux.HandleSCIM(scimHandler.Serve)
 
 	// MCP Catalog Entries (user routes to access single-user and remote MCP servers from all sources)
@@ -207,6 +218,7 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	mux.HandleFunc("PUT /api/vmcps/{vmcp_id}", vmcps.Update)
 	mux.HandleFunc("POST /api/vmcps/{vmcp_id}/trigger-update", vmcps.TriggerUpdate)
 	mux.HandleFunc("POST /api/vmcps/{vmcp_id}/reveal", vmcps.Reveal)
+	mux.HandleFunc("GET /api/vmcps/{vmcp_id}/components/{component_id}/configuration-presence", vmcps.ConfigurationPresence)
 	mux.HandleFunc("POST /api/vmcps/{vmcp_id}/deconfigure", vmcps.Deconfigure)
 	mux.HandleFunc("DELETE /api/vmcps/{vmcp_id}", vmcps.Delete)
 	mux.HandleFunc("POST /api/vmcps/{vmcp_id}/components/{component_id}/generate-tool-previews", mcpCatalogs.GenerateVMCPComponentToolPreviews)
@@ -475,7 +487,7 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	mux.HandleFunc("DELETE /api/git-credentials/{id}", gitCredentials.Delete)
 
 	// MCP Capacity (admin only)
-	mcpCapacityHandler := handlers.NewMCPCapacityHandler(services.MCPSessionManager)
+	mcpCapacityHandler := handlers.NewMCPCapacityHandler(capacity)
 	mux.HandleFunc("GET /api/mcp-capacity", mcpCapacityHandler.GetCapacity)
 
 	// EULA
@@ -515,22 +527,18 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	}))
 
 	// LLM gateway (embedded Bifrost)
-	llmGateway := handlers.NewLLMGatewayHandler(services.BifrostEngine, handlers.LLMGatewayRevisions{
-		Current: providerconfigurationchange.CurrentLLMGatewayRevision,
-		Advance: providerconfigurationchange.AdvanceLLMGatewayRevision,
-	}, services.ModelAccessPolicyHelper)
+	llmGateway := handlers.NewLLMGatewayHandler(services.BifrostEngine, services.ModelAccessPolicyHelper)
 	mux.HandleFunc("GET /api/llm-gateway/status", llmGateway.Status)
 	mux.HandleFunc("GET /api/llm-gateway/metrics", llmGateway.Metrics)
 	mux.HandleFunc("POST /api/llm-gateway/sync-models", llmGateway.SyncModels)
-	mux.HandleFunc("GET /api/llm-gateway/settings", llmGateway.GetSettings)
-	mux.HandleFunc("PUT /api/llm-gateway/settings", llmGateway.UpdateSettings)
+	mux.HandleFunc("GET /api/llm-gateway/settings", llmGateway.GetSubscriptionPassthroughSettings)
 	mux.HandleFunc("GET /api/llm-gateway/budgets", llmGateway.ListBudgets)
 	mux.HandleFunc("POST /api/llm-gateway/budgets", llmGateway.CreateBudget)
 	mux.HandleFunc("GET /api/llm-gateway/budgets/{budget_id}", llmGateway.GetBudget)
 	mux.HandleFunc("PUT /api/llm-gateway/budgets/{budget_id}", llmGateway.UpdateBudget)
 	mux.HandleFunc("DELETE /api/llm-gateway/budgets/{budget_id}", llmGateway.DeleteBudget)
 	mux.HandleFunc("GET /api/llm-gateway/budgets/{budget_id}/usage", llmGateway.BudgetUsage)
-	mux.HandleFunc("/api/llm-gateway/admin/{path...}", llmGateway.Proxy)
+	llmGateway.RegisterAdminRoutes(mux)
 
 	// Guardrails, for LLM gateway traffic and MCP tool calls
 	guardrailsHandler := handlers.NewGuardrailsHandler(services.GuardrailEngine)
@@ -562,6 +570,7 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	// Auth providers
 	mux.HandleFunc("GET /api/auth-providers", authProviders.List)
 	mux.HandleFunc("GET /api/auth-providers/{id}", authProviders.ByID)
+	mux.HandleFunc("GET /api/auth-providers/{id}/configuration", authProviders.Configuration)
 	mux.HandleFunc("POST /api/auth-providers/{id}/configure", authProviders.Configure)
 	mux.HandleFunc("POST /api/auth-providers/{id}/deconfigure", authProviders.Deconfigure)
 	mux.HandleFunc("POST /api/auth-providers/{id}/stage", authProviders.Stage)
@@ -605,6 +614,7 @@ func NewRouter(ctx context.Context, services *services.Services) (*Router, error
 	mux.HandleFunc("GET /api/setup/temp-user", setupHandler.GetTempUser)
 	mux.HandleFunc("POST /api/setup/confirm-owner", setupHandler.ConfirmOwner)
 	mux.HandleFunc("POST /api/setup/cancel-temp-login", setupHandler.CancelTempLogin)
+	mux.HandleFunc("POST /api/setup/local-owner", setupHandler.CreateLocalOwner)
 
 	// Models
 	mux.HandleFunc("POST /api/models", models.Create)

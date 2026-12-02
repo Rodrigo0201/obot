@@ -1,14 +1,15 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import Confirm from '$lib/components/Confirm.svelte';
 	import Skeleton from '$lib/components/Skeleton.svelte';
 	import ProviderCard from '$lib/components/admin/ProviderCard.svelte';
 	import AddProviderDialog from '$lib/components/llm-gateway/AddProviderDialog.svelte';
+	import ConfigureProviderDialog from '$lib/components/llm-gateway/ConfigureProviderDialog.svelte';
 	import GatewayStatusBanner from '$lib/components/llm-gateway/GatewayStatusBanner.svelte';
 	import { m } from '$lib/i18n';
 	import type { BaseProvider } from '$lib/services/admin/types';
 	import {
 		deleteProvider,
-		getSettings,
 		getStatus,
 		listProviderKeys,
 		listProviders,
@@ -22,10 +23,9 @@
 		providerIconClass,
 		providerLabel
 	} from '$lib/services/llm-gateway/providers';
-	import { profile } from '$lib/stores';
+	import { profile, notifications } from '$lib/stores';
 	import { adminConfigStore } from '$lib/stores/adminConfig.svelte';
-	import { success } from '$lib/stores/success';
-	import { goto } from '$lib/url';
+	import { replaceState } from '$lib/url';
 	import { TriangleAlert } from '@lucide/svelte';
 	import { onMount } from 'svelte';
 
@@ -34,24 +34,29 @@
 	interface Props {
 		// Reports whether the gateway is running, so the page can offer actions that need it.
 		onReadyChange?: (ready: boolean) => void;
+		onModelsChange?: (change?: { providers: number }) => void;
 	}
 
-	let { onReadyChange }: Props = $props();
+	let { onReadyChange, onModelsChange }: Props = $props();
 
 	let status = $state<GatewayStatus>();
 	let providers = $state<Provider[]>([]);
 	let keys = $state<Record<string, ProviderKey[]>>({});
 	let loading = $state(true);
 	let addDialog = $state<ReturnType<typeof AddProviderDialog>>();
+	let configureDialog = $state<ReturnType<typeof ConfigureProviderDialog>>();
+	let openingProvider = $state<string>();
+	let openRequest = 0;
 	let removing = $state<string>();
-	// With Claude subscriptions allowed, Anthropic works without keys of its own.
-	let subscriptionPassthrough = $state(false);
 
 	let readonly = $derived(profile.current.isAdminReadonly?.());
-	let allKeyNames = $derived(Object.values(keys).flatMap((ks) => ks.map((k) => k.name)));
+	let keyNamesByProvider = $derived(
+		Object.fromEntries(Object.entries(keys).map(([p, ks]) => [p, ks.map((k) => k.name)]))
+	);
+	let allKeyNames = $derived(Object.values(keyNamesByProvider).flat());
 
-	async function load() {
-		loading = true;
+	async function load(options?: { silent?: boolean }) {
+		if (!options?.silent) loading = true;
 		try {
 			status = await getStatus();
 			onReadyChange?.(!!status.ready);
@@ -62,14 +67,8 @@
 				providers.map(async (p) => [p.name, await listProviderKeys(p.name).catch(() => [])])
 			);
 			keys = Object.fromEntries(entries);
-			if (providers.some((p) => p.name === 'anthropic')) {
-				subscriptionPassthrough = (await getSettings().catch(() => undefined))
-					?.subscriptionPassthrough
-					? true
-					: false;
-			}
 		} finally {
-			loading = false;
+			if (!options?.silent) loading = false;
 		}
 	}
 
@@ -112,11 +111,33 @@
 		};
 	}
 
-	function openProvider(name: string) {
-		goto(`/models/providers/${encodeURIComponent(name)}`);
+	async function openProvider(name: string) {
+		const request = ++openRequest;
+		openingProvider = name;
+		let opened = false;
+		try {
+			opened = (await configureDialog?.open(name)) ?? false;
+		} catch {
+			// The request reports its own error.
+		}
+		if (request !== openRequest) return;
+		openingProvider = undefined;
+		if (!opened) void load({ silent: true });
 	}
 
-	onMount(load);
+	async function openLinkedProvider() {
+		const name = page.url.searchParams.get('provider');
+		if (!name) return;
+		const url = new URL(page.url.toString());
+		url.searchParams.delete('provider');
+		replaceState(url);
+		if (providers.some((p) => p.name === name)) await openProvider(name);
+	}
+
+	onMount(async () => {
+		await load();
+		await openLinkedProvider();
+	});
 </script>
 
 <div class="flex flex-col gap-8">
@@ -151,6 +172,7 @@
 						provider={card}
 						iconClass={providerIconClass(p.custom_provider_config?.base_provider_type ?? p.name)}
 						{readonly}
+						configureLoading={openingProvider === p.name}
 						onConfigure={() => openProvider(p.name)}
 						onDeconfigure={() => (removing = p.name)}
 					>
@@ -161,7 +183,9 @@
 								{/if}
 								{#if p.custom_provider_config?.is_key_less}
 									<span>{m.models_providers_no_keys()}</span>
-								{:else if ks.length === 0 && p.name === 'anthropic' && subscriptionPassthrough}
+								{:else if ks.length === 0 && p.name === 'openai' && p.subscription_passthrough}
+									<span>{m.models_providers_chatgpt_subscriptions_only()}</span>
+								{:else if ks.length === 0 && p.name === 'anthropic' && p.subscription_passthrough}
 									<span>{m.models_providers_subscriptions_only()}</span>
 								{:else if ks.length === 0}
 									<span class="text-warning">{m.models_providers_no_keys_add_one()}</span>
@@ -200,10 +224,11 @@
 		if (removing) {
 			const name = providerLabel(removing);
 			await deleteProvider(removing);
-			success.add(m.models_providers_removed({ name }));
+			notifications.add(m.models_providers_removed({ name }), 'success');
 		}
 		removing = undefined;
 		await load();
+		onModelsChange?.({ providers: providers.length });
 	}}
 	oncancel={() => (removing = undefined)}
 />
@@ -212,9 +237,18 @@
 	bind:this={addDialog}
 	configured={providers.map((p) => p.name)}
 	existingKeyNames={allKeyNames}
-	onCreated={(name) => {
+	onCreated={async (name) => {
 		adminConfigStore.setModelProviderConfigured(true);
-		success.add(m.models_providers_added({ name: providerLabel(name) }));
-		openProvider(name);
+		notifications.add(m.models_providers_added({ name: providerLabel(name) }), 'success');
+		await openProvider(name);
+	}}
+/>
+
+<ConfigureProviderDialog
+	bind:this={configureDialog}
+	{keyNamesByProvider}
+	onClosed={() => {
+		load({ silent: true });
+		onModelsChange?.();
 	}}
 />

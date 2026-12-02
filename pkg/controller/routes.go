@@ -26,6 +26,7 @@ import (
 	"github.com/obot-platform/obot/pkg/controller/handlers/providerconfigurationchange"
 	"github.com/obot-platform/obot/pkg/controller/handlers/scheduledauditlogexport"
 	"github.com/obot-platform/obot/pkg/controller/handlers/skillrepository"
+	"github.com/obot-platform/obot/pkg/controller/handlers/subscription"
 	"github.com/obot-platform/obot/pkg/controller/handlers/systemmcpserver"
 	vmcphandler "github.com/obot-platform/obot/pkg/controller/handlers/vmcp"
 	"github.com/obot-platform/obot/pkg/controller/handlers/vmcpinstance"
@@ -42,12 +43,12 @@ func (c *Controller) setupRoutes() {
 		root.Type(&v1.AgentInstance{}).HandlerFunc(agents.Reconcile)
 	}
 
-	providers := provider.New(c.services.GatewayClient, c.services.ProviderDispatcher, c.services.LicenseProvider, c.services.ProviderRegistryPaths)
-	providerConfigurationChanges := providerconfigurationchange.New(c.services.GatewayClient, c.services.ProviderDispatcher, c.services.LicenseProvider, c.services.PostgresDSN, c.services.StorageClient)
+	providers := provider.New(c.services.GatewayClient, c.services.ProviderDispatcher, c.services.EntitlementProvider, c.services.ProviderRegistryPaths)
+	providerConfigurationChanges := providerconfigurationchange.New(c.services.GatewayClient, c.services.ProviderDispatcher, c.services.EntitlementProvider, c.services.PostgresDSN, c.services.StorageClient)
 	credentialCleanup := cleanup.NewCredentials(c.services.MCPSessionManager, c.services.GatewayClient, c.services.ServerURL)
 	userCleanup := cleanup.NewUserCleanup(c.services.GatewayClient, c.services.AccessControlRuleHelper)
 	authProviderCleanup := cleanup.NewAuthProviderCleanup(c.services.GatewayClient)
-	mcpCatalog := mcpcatalog.New(c.services.DefaultMCPCatalogPath, c.services.DefaultSystemMCPCatalogPath, c.services.GatewayClient, c.services.AccessControlRuleHelper, c.services.MCPSessionManager, c.services.GitMaxRepoSizeMB)
+	mcpCatalog := mcpcatalog.New(c.services.DefaultMCPCatalogPath, c.services.DefaultSystemMCPCatalogPath, c.services.ImageRegistry, c.services.GatewayClient, c.services.AccessControlRuleHelper, c.services.MCPSessionManager, c.services.GitMaxRepoSizeMB)
 	mdmAssetSource := mdmassetsource.New(c.services.MDMAssetSource, c.services.ServerURL, c.services.GatewayClient)
 	skillRepository := skillrepository.New(c.services.GatewayClient, c.services.GitMaxRepoSizeMB)
 	mcpserver := mcpserver.New(c.services.GatewayClient, c.services.MCPSessionManager, c.services.MCPOAuthTokenStorage, c.services.MCPNetworkPolicyEnabled, c.services.MCPDefaultDenyAllEgress, c.services.SingleUserIdleServerShutdownInterval, c.services.MultiUserIdleServerShutdownInterval, c.services.ServerURL, c.services.MCPRuntimeBackend, c.services.MCPImagePullSecrets)
@@ -73,6 +74,7 @@ func (c *Controller) setupRoutes() {
 
 	// ModelProviders
 	root.Type(&v1.ModelProvider{}).HandlerFunc(providers.SetModelProviderConfiguredStatus)
+	root.Type(&v1.ModelProvider{}).HandlerFunc(providers.RefreshAzureDeployments)
 	root.Type(&v1.ModelProvider{}).HandlerFunc(providers.BackPopulateModels)
 	root.Type(&v1.ModelProvider{}).FinalizeFunc(v1.ModelProviderFinalizer, providers.CleanupModelProvider)
 
@@ -99,6 +101,14 @@ func (c *Controller) setupRoutes() {
 	// Provider Configuration Changes
 	root.Type(&v1.ProviderConfigurationChange{}).HandlerFunc(providerConfigurationChanges.Reconcile)
 
+	// Subscription and EntitlementUsage, when the environment is billed
+	if c.services.BillingProvider != nil {
+		subscriptions := subscription.New(c.services.BillingProvider.Client, c.services.GatewayClient)
+		subscriptionRoute := root.Type(&v1.Subscription{}).Namespace(system.DefaultNamespace).Name(system.SubscriptionName)
+		subscriptionRoute.HandlerFunc(subscriptions.Sync)
+		subscriptionRoute.HandlerFunc(subscriptions.EnsureOverLimitSince)
+		root.Type(&v1.EntitlementUsage{}).Namespace(system.DefaultNamespace).Name(system.EntitlementUsageName).HandlerFunc(subscriptions.CountUsage)
+	}
 	root.Type(&v1.ModelInfo{}).HandlerFunc(cleanup.Cleanup)
 
 	// MDMAssetSource

@@ -212,6 +212,22 @@ func (r *Context) UserIsAuditor() bool {
 	return slices.Contains(r.User.GetGroups(), types.GroupAuditor)
 }
 
+// UserIsReadonlyAdmin identifies holders of the add-on. Admins and Owners inherit the same read group.
+func (r *Context) UserIsReadonlyAdmin() bool {
+	return r.UserCanReadAsAdmin() && !r.UserIsAdmin()
+}
+
+// UserCanReadAsAdmin checks the read group shared by Read-Only Admin, Admin and Owner.
+func (r *Context) UserCanReadAsAdmin() bool {
+	return slices.Contains(r.User.GetGroups(), types.GroupAdminReadonly)
+}
+
+// UserCanViewAdmin reports whether the user may read the admin area: owners, admins, admin read-only users and
+// auditors. It grants no change; check UserIsAdmin for that.
+func (r *Context) UserCanViewAdmin() bool {
+	return r.UserCanReadAsAdmin() || r.UserIsAuditor()
+}
+
 func (r *Context) UserIsPowerUser() bool {
 	return slices.Contains(r.User.GetGroups(), types.GroupPowerUser)
 }
@@ -239,6 +255,15 @@ func (r *Context) AuthProviderUserID() string {
 func (r *Context) AuthProviderNameAndNamespace() (string, string) {
 	return cmp.Or(r.User.GetExtra()["auth_provider_name"]...),
 		cmp.Or(r.User.GetExtra()["auth_provider_namespace"]...)
+}
+
+// UserIsBootstrap reports whether the caller signed in with the bootstrap token. The bootstrap authenticator is the
+// only one that sets the auth provider name "bootstrap" without a namespace; every real auth provider sets both. The
+// username is deliberately not used: any user can rename themself to "bootstrap", and an identity provider can
+// supply that name at first sign-in.
+func (r *Context) UserIsBootstrap() bool {
+	name, namespace := r.AuthProviderNameAndNamespace()
+	return name == system.BootstrapName && namespace == ""
 }
 
 func (r *Context) UserTimezone() string {

@@ -1,9 +1,5 @@
 import { page as appPage } from '$app/state';
-import {
-	COMMUNITY_ENTITLEMENT,
-	COMMUNITY_SIGNUP_BANNER_COPY,
-	ENTERPRISE_ENTITLEMENT
-} from '$lib/constants';
+import { COMMUNITY_SIGNUP_BANNER_COPY } from '$lib/constants';
 import { Group } from '$lib/services';
 import type { AuthProvider, License } from '$lib/services/admin/types';
 import type { Profile, Version } from '$lib/services/user/types';
@@ -128,12 +124,12 @@ describe('Layout.svelte', () => {
 	});
 
 	describe('LLM gateway navigation', () => {
-		it('names the models page LLM Gateway, marked beta', async () => {
+		it('names the models page LLM Gateway without a beta badge', async () => {
 			await renderLayout([Group.ADMIN]);
 			await expandSection('ai-resources', '/models');
-			await expect
-				.element(page.getByCSS('a.sidebar-link[href="/models"]'))
-				.toHaveTextContent('LLM Gateway Beta');
+			const link = page.getByCSS('a.sidebar-link[href="/models"]');
+			await expect.element(link).toHaveTextContent('LLM Gateway');
+			await expect.element(link).not.toHaveTextContent('Beta');
 		});
 	});
 
@@ -224,11 +220,108 @@ describe('Layout.svelte', () => {
 		});
 	});
 
+	describe('plan limits banner', () => {
+		const overMemory: Partial<Version> = {
+			billingEnabled: true,
+			licenseEntitlementViolations: [
+				{
+					type: 'memoryLimit',
+					namespace: '',
+					name: ''
+				}
+			]
+		};
+
+		it('shows admins that a billed environment is over its plan limits', async () => {
+			await renderLayout([Group.ADMIN], overMemory);
+
+			await expect
+				.element(page.getByText(/This environment is over its plan\. To keep everyone signed in/))
+				.toBeVisible();
+			await expect
+				.element(page.getByRole('link', { name: 'View Plan', exact: true }))
+				.toBeVisible();
+		});
+
+		it('shows users the banner without the link to the plan', async () => {
+			await renderLayout([Group.USER], overMemory);
+
+			await expect
+				.element(page.getByText(/This environment is over its plan\. To keep everyone signed in/))
+				.toBeVisible();
+			await expect
+				.element(page.getByRole('link', { name: 'View Plan', exact: true }))
+				.not.toBeInTheDocument();
+		});
+
+		it("isn't shown without billing", async () => {
+			await renderLayout([Group.ADMIN], { ...overMemory, billingEnabled: false });
+
+			await expect
+				.element(page.getByText(/This environment is over its plan\. To keep everyone signed in/))
+				.not.toBeInTheDocument();
+		});
+
+		it("doesn't warn a billed environment that it's nearing the user limit", async () => {
+			await renderLayout([Group.ADMIN], { billingEnabled: true, userCount: 95, userLimit: 100 });
+
+			await expect.element(page.getByText(/almost at the user limit/)).not.toBeInTheDocument();
+		});
+
+		it("doesn't show the license's user limit banner on the plan page", async () => {
+			const url = vi
+				.spyOn(appPage, 'url', 'get')
+				.mockReturnValue(
+					new URL('http://localhost/admin/platform?view=license') as typeof appPage.url
+				);
+			try {
+				await renderLayout([Group.ADMIN], {
+					billingEnabled: true,
+					userCount: 7,
+					userLimit: 6,
+					licenseEntitlementViolations: [
+						{
+							type: 'userLimit',
+							namespace: '',
+							name: ''
+						}
+					]
+				});
+
+				await expect.element(page.getByText(/at the user limit/)).not.toBeInTheDocument();
+				await expect
+					.element(page.getByRole('button', { name: 'Resolve', exact: true }))
+					.not.toBeInTheDocument();
+			} finally {
+				url.mockRestore();
+			}
+		});
+
+		it('sends admins to the plan for a feature the plan is missing', async () => {
+			await renderLayout([Group.ADMIN], {
+				billingEnabled: true,
+				licenseEntitlementViolations: [
+					{
+						type: 'authProvider',
+						namespace: '',
+						name: 'okta-auth-provider'
+					}
+				]
+			});
+
+			await expect
+				.element(page.getByRole('link', { name: 'View Plan', exact: true }))
+				.toBeVisible();
+			await expect
+				.element(page.getByRole('button', { name: 'Resolve', exact: true }))
+				.not.toBeInTheDocument();
+		});
+	});
+
 	describe('SCIM setup banner', () => {
 		const communityLicense: Partial<License> = {
 			licenseKey: 'community-license-key',
-			enterprise: true,
-			entitlements: [COMMUNITY_ENTITLEMENT]
+			entitlements: { ...getLicenseResponse.entitlements, community: true }
 		};
 		const owner: Partial<Profile> = {
 			isOwner: () => true
@@ -341,8 +434,7 @@ describe('Layout.svelte', () => {
 		const day = 24 * 60 * 60 * 1000;
 		const communityLicense: Partial<License> = {
 			licenseKey: 'community-license-key',
-			enterprise: true,
-			entitlements: [COMMUNITY_ENTITLEMENT]
+			entitlements: { ...getLicenseResponse.entitlements, community: true }
 		};
 		const owner: Partial<Profile> = {
 			isOwner: () => true
@@ -464,6 +556,27 @@ describe('Layout.svelte', () => {
 		});
 	});
 
+	describe('license violation banner with an expired license file', () => {
+		const day = 24 * 60 * 60 * 1000;
+
+		it('says the license file expired', async () => {
+			await renderLayout(
+				[Group.ADMIN],
+				{
+					licenseEntitlementViolations: [
+						{ type: 'authProvider', namespace: 'default', name: 'okta-auth-provider' }
+					]
+				},
+				{ licenseFile: true, expiresAt: new Date(Date.now() - day).toISOString() }
+			);
+
+			await expect.element(page.getByText('expired', { exact: true })).toBeVisible();
+			await expect
+				.element(page.getByRole('button', { name: 'Resolve', exact: true }).first())
+				.toBeVisible();
+		});
+	});
+
 	describe('community signup banner', () => {
 		const copy = COMMUNITY_SIGNUP_BANNER_COPY;
 
@@ -474,6 +587,12 @@ describe('Layout.svelte', () => {
 			const register = page.getByRole('link', { name: 'Register', exact: true });
 			await expect.element(register).toBeVisible();
 			await expect.element(register).toHaveAttribute('href', '/admin/platform?view=license');
+		});
+
+		it('does not show for an air-gapped installation', async () => {
+			await renderLayout([Group.ADMIN], {}, { airgap: true });
+
+			await expect.element(page.getByText(copy, { exact: true })).not.toBeInTheDocument();
 		});
 
 		it('does not show for basic users', async () => {
@@ -494,9 +613,7 @@ describe('Layout.svelte', () => {
 					{
 						type: 'userLimit',
 						namespace: 'default',
-						name: 'users',
-						requiredEntitlements: [ENTERPRISE_ENTITLEMENT],
-						missingEntitlements: [ENTERPRISE_ENTITLEMENT]
+						name: 'users'
 					}
 				]
 			});
@@ -513,8 +630,7 @@ describe('Layout.svelte', () => {
 				{},
 				{
 					licenseKey: 'community-license-key',
-					enterprise: true,
-					entitlements: [COMMUNITY_ENTITLEMENT]
+					entitlements: { ...getLicenseResponse.entitlements, community: true }
 				}
 			);
 
@@ -527,8 +643,7 @@ describe('Layout.svelte', () => {
 				{ enterprise: true },
 				{
 					licenseKey: 'enterprise-license-key',
-					enterprise: true,
-					entitlements: [ENTERPRISE_ENTITLEMENT]
+					entitlements: { ...getLicenseResponse.entitlements, enterprise: true }
 				}
 			);
 

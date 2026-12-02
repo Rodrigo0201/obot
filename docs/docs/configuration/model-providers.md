@@ -37,6 +37,8 @@ Keys are only sent to the address they were entered for:
 - **Changing a provider's base URL removes its keys.** The provider page asks you to confirm, and you add the keys again after saving. Through the API, a base URL change is refused while the provider has keys, unless the request adds `?removeKeys=true` to `PUT /api/llm-gateway/admin/providers/{name}`.
 - **Changing a key's server URL or endpoint requires entering its secrets again** (its API key or client secret), so a stored secret can't be redirected to another server.
 
+When **Allow ChatGPT subscriptions** is enabled on the built-in OpenAI provider, its **Extra headers** are also sent to `chatgpt.com` for subscription requests. Only configure header values that may be shared with OpenAI; do not add secrets intended only for an egress gateway or another service.
+
 ### Amazon Bedrock {#amazon-bedrock}
 
 Add the **AWS Bedrock** provider with a Bedrock API key or an access key ID and secret access key, and the region.
@@ -69,9 +71,7 @@ The gateway is always on. These settings control it:
 
 | Flag / environment variable | Description |
 | --- | --- |
-| `--llm-gateway-data-dir` / `OBOT_SERVER_LLM_GATEWAY_DATA_DIR` | Where the gateway keeps its generated configuration and model price data and, with SQLite, its stores and encryption key (default `$XDG_DATA_HOME/obot/llm-gateway`). |
-| `--llm-gateway-postgres-dsn` / `OBOT_SERVER_LLM_GATEWAY_POSTGRES_DSN` | Postgres database for gateway configuration. Must be a different database from Obot's. When Obot itself uses Postgres and this is unset, Obot creates a `<database>_llm_gateway` database on the same server, so every replica shares the gateway's state. If Obot's database user can't create databases, create it yourself, owned by Obot's database user, or set this; otherwise the gateway doesn't start, rather than keep separate state on each replica. When the configuration changes, every replica reloads it within seconds; requests already in flight finish first. |
-| `--llm-gateway-encryption-key` / `OBOT_SERVER_LLM_GATEWAY_ENCRYPTION_KEY` | Key that encrypts provider credentials at rest. When unset, a key is generated: when the gateway uses Postgres (Obot on Postgres, or `OBOT_SERVER_LLM_GATEWAY_POSTGRES_DSN` set) it is stored in Obot's database (encrypted with Obot's own encryption configuration, if any) and shared by every replica; with SQLite it is stored in the data dir. Set it before the first start: changing it later makes stored provider keys unreadable, and they must be entered again. |
+| `--llm-gateway-data-dir` / `OBOT_SERVER_LLM_GATEWAY_DATA_DIR` | Where the gateway keeps model price and capability files (default `$XDG_DATA_HOME/obot/llm-gateway`). |
 | `--llm-gateway-log-level` / `OBOT_SERVER_LLM_GATEWAY_LOG_LEVEL` | Log level for the embedded gateway (default `warn`). |
 | `--llm-gateway-model-data-url` / `OBOT_SERVER_LLM_GATEWAY_MODEL_DATA_URL` | Where the gateway refreshes model prices and capabilities from, every 6 hours (default `https://upgrade-server.obot.ai/v1/model-data`). Obot's published images and release binaries include a copy of this data, so the gateway works without reaching this URL; set `off` to use only that copy, for example in air-gapped installs. See [model pricing](../llm-gateway/audit.md#model-pricing). |
 | `--daily-user-input-token-limit` / `--daily-user-output-token-limit` | Seed the *Daily token limit* budget, with administrators exempt, on every profile that exists when the gateway first starts (the *Default Policy* on a new installation). After that, edit or remove each profile's copy on its page; changing these settings has no effect. |
@@ -83,4 +83,4 @@ Through the API, the gateway's global proxy (`/api/llm-gateway/admin/proxy-confi
 
 - [LLM Gateway overview](../llm-gateway/how-it-works.md) — the LLM Gateway page, default models, routing rules and fallbacks
 - [Profiles](../functionality/model-access-policies.md) — grant users access to specific models
-- [Upgrading from model providers](../llm-gateway/upgrade.md) — how earlier model provider configuration moves to the gateway
+- [Upgrading from v0.27](../llm-gateway/upgrade.md) — migration availability and guidance for existing installations

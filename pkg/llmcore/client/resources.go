@@ -30,7 +30,7 @@ func resourceName(id string) string {
 // callers must discard the result when the returned error is non-nil.
 func (s *Client) Load(ctx context.Context) (LoadResult, error) {
 	cfg := Config{
-		Providers: map[schemas.ModelProvider]schemas.ProviderConfig{},
+		Providers: map[schemas.ModelProvider]ProviderConfig{},
 		Keys:      map[schemas.ModelProvider][]schemas.Key{},
 		Rules:     map[string]tables.TableRoutingRule{},
 		Settings:  map[string]json.RawMessage{},
@@ -55,7 +55,17 @@ func (s *Client) Load(ctx context.Context) (LoadResult, error) {
 		}
 
 		name := schemas.ModelProvider(p.Spec.ID)
-		cfg.Providers[name] = data.Config
+		if cfg.AzureAccounts == nil {
+			cfg.AzureAccounts = map[schemas.ModelProvider]map[string]AzureAccount{}
+		}
+
+		cfg.AzureAccounts[name] = data.AzureAccounts
+		if cfg.AzureDiscoveries == nil {
+			cfg.AzureDiscoveries = map[schemas.ModelProvider]map[string]AzureDiscoverySnapshot{}
+		}
+
+		cfg.AzureDiscoveries[name] = data.AzureDiscoveries
+		cfg.Providers[name] = data.RuntimeConfig()
 		cfg.Keys[name] = data.Keys
 	}
 

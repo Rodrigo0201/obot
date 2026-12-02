@@ -7,6 +7,7 @@ before:
     # With MODEL_DATA_URL set, as the release workflow sets it, download the LLM gateway's
     # model prices and capabilities, which the binary embeds (see pkg/modeldata).
     - go run ./tools/fetch-model-data
+    - go run -trimpath -tags=kustomize_disable_go_plugin_support ./tools/list-images -tag {{ .Tag }} -system-catalog .release-images/system-mcp-catalog -out .release-images/images.txt
 
 builds:
   - id: build-darwin
@@ -58,17 +59,21 @@ release:
   github:
     owner: "obot-platform"
     name: "obot"
+  extra_files:
+    - glob: .release-sboms/*.spdx.json
+    - glob: .release-images/images.txt
+    - glob: tools/airgap-images.sh
   make_latest: false
   prerelease: auto
 
-brews:
+homebrew_casks:
   - name: obot
     description: "Obot CLI"
-    install: |
-      bin.install "obot"
+    binaries:
+      - obot
     homepage: "https://github.com/obot-platform/obot"
     skip_upload: auto
-    directory: "Formula"
+    directory: "Casks"
     repository:
       owner: obot-platform
       name: homebrew-tap

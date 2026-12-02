@@ -87,9 +87,24 @@ const sidebars = {
 					"label": "Add hosted MCP servers"
 				},
 				{
-					"type": "doc",
-					"id": "mcp-gateway/server-configuration",
-					"label": "MCP server configuration"
+					"type": "category",
+					"label": "MCP server configuration",
+					"link": {
+						"type": "doc",
+						"id": "mcp-gateway/server-configuration"
+					},
+					"items": [
+						{
+							"type": "doc",
+							"id": "configuration/tutorials/slack-mcp-server",
+							"label": "Slack MCP Server"
+						},
+						{
+							"type": "doc",
+							"id": "configuration/tutorials/vercel-mcp-server",
+							"label": "Vercel MCP Server"
+						}
+					]
 				},
 				{
 					"type": "doc",
@@ -154,7 +169,7 @@ const sidebars = {
 				{
 					"type": "doc",
 					"id": "llm-gateway/upgrade",
-					"label": "Upgrading from model providers"
+					"label": "Upgrading from v0.27"
 				},
 				{
 					"type": "doc",
@@ -308,6 +323,11 @@ const sidebars = {
 					"type": "doc",
 					"id": "installation/network-requirements",
 					"label": "Network requirements"
+				},
+				{
+					"type": "doc",
+					"id": "configuration/mcp-server-egress-control",
+					"label": "MCP server egress control"
 				},
 				{
 					"type": "doc",
