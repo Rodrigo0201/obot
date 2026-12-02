@@ -16,9 +16,10 @@ services:
       OBOT_SERVER_ENABLE_AUTHENTICATION: "true"
       OBOT_BOOTSTRAP_TOKEN: "${OBOT_BOOTSTRAP_TOKEN:-}"
       OBOT_SERVER_HOSTNAME: "https://${OBOT_HOST:-obot.contrail.com.br}"
-      # Não contata serviços da Obot (telemetria, licença online, update check, preços de modelo).
-      # MCPs e catálogos já implantados não são afetados.
-      OBOT_SERVER_AIRGAP: "true"
+      # Desliga telemetria e checagem de update. NÃO usar OBOT_SERVER_AIRGAP: ele desativa
+      # a validação online da licença Community, que libera o login pelo Microsoft Entra.
+      OBOT_SERVER_PRODUCT_ANALYTICS_MODE: "off"
+      OBOT_SERVER_DISABLE_UPDATE_CHECK: "true"
       OBOT_SERVER_DSN: "postgres://${OBOT_DB_USER:-obot}:${OBOT_DB_PASSWORD}@postgres-prod:5432/${OBOT_DB_NAME:-obot}?sslmode=${OBOT_DB_SSLMODE:-disable}"
       # Nginx Proxy Configuration (OBRIGATÓRIO)
       VIRTUAL_HOST: "${OBOT_HOST:-obot.contrail.com.br}"
